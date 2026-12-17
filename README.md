@@ -78,7 +78,7 @@ MCP Server 位于 `backend/mcp_server/`，独立进程（stdio），复用 `agen
 - **后端**：Python 3.12 + FastAPI + httpx；RAG：fastembed（BGE-small-zh 本地）+ LanceDB + jieba
 - **Agent**：LangGraph StateGraph 多 Agent 编排（Router→售前/售后/投诉→终审），DeepSeek function calling 工具调用
 - **MCP**：`mcp`（FastMCP，stdio 传输）
-- **工程质量**：ESLint 9（native flat config）+ Pytest 风格自测脚本
+- **工程质量**：ESLint 9（native flat config）+ TS strict + 三层错误边界（`error`/`global-error`/`not-found`）+ Pytest 风格自测脚本
 
 ## 快速开始
 
@@ -98,7 +98,7 @@ npm run dev                             # http://localhost:3000
 
 打开 http://localhost:3000（`/` 自动跳 `/chat`），左侧三个入口跨路由常驻，移动端收成顶部导航：
 
-- **客服对话 `/chat`**：LangGraph 多 Agent 编排。Router 自动判断售前/售后/投诉/澄清，售前查商品推荐，售后支持拦截物流、查订单与退款受阻诊断；回答带 `[1][2]` 角标，**点击弹出来源卡片可溯源核对**；「多 Agent 处理过程」面板展示 4 个专家花名册（命中高亮）、Router 意图、handoff 行、专家工具轨迹与终审裁决；会话栏支持新建/改名/两步确认删除（SQLite `data/app.db` 持久化）
+- **客服对话 `/chat`**：LangGraph 多 Agent 编排。Router 自动判断售前/售后/投诉/澄清，售前查商品推荐，售后支持拦截物流、查订单与退款受阻诊断；SSE 真流式（`step` 过程事件 + `delta` 逐 token 终稿 + `thread_id` 多轮记忆）；回答带 `[1][2]` 角标，**点击弹出来源卡片可溯源核对**；「多 Agent 处理过程」面板流式填充 4 个专家花名册（命中高亮）、Router 意图、handoff 行、专家工具轨迹与终审裁决；会话栏支持新建/改名/两步确认删除（SQLite `data/app.db` 持久化）
 - **知识库后台 `/kb`**：商家侧知识运营；43 篇文档的切片列表与行内编辑，维护商品知识/售后政策；保存即重新嵌入并失效旧检索；重建索引进度与耗时在 toast 里显示
 - **系统概览 `/overview`**：只陈述仓库事实基线，展示一次请求的路由/专家/终审流程、质量与边界、10 个注册工具（MCP 暴露 4 个）和 3 条演示路线，不引入虚构指标
 
@@ -195,6 +195,7 @@ docs/
 ```bash
 python -m backend.app.rag.pipeline build   # 索引构建（C8）
 python -m backend.app.rag.selftest         # 检索质量 ≥80%（C9，当前 90%）
+python -m backend.app.rag.retrieval_metrics # 排序指标 Hit@k / MRR / 域外拒答
 python -m backend.app.rag.eval             # 开/关 RAG 对比（C10）
 npx tsc --noEmit && npm run lint && npm run build  # 前端全绿
 node scripts/smoke.mjs                     # 交付冒烟 10 项（双服务启动后跑）

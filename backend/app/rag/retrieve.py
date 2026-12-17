@@ -1,9 +1,14 @@
 """
-混合检索：BM25（关键词）+ 向量（语义），RRF 融合返回 top-k。
+混合检索：BM25（关键词）+ 向量（语义）→ RRF 融合 → 轻量重排 → 相关度阈值过滤。
 
 - BM25：jieba 分词（无 jieba 时回退字符 bigram），k1=1.5 b=0.75，零额外依赖
 - 向量：LanceDB 表向最近邻
 - 融合：score = Σ 1/(60 + rank)（RRF，rank 从 1 起）
+- 重排：对 RRF top-N（默认 8）做零依赖加权重排
+  relevance = 0.50 * RRF 绝对分 + 0.35 * 查询词覆盖率 + 0.15 * 标题/类目命中率
+  （开关 RAG_RERANK=0 可关闭，回退原 RRF 序）
+- 阈值：relevance < RAG_MIN_RELEVANCE 的切片不返回；全部低分时返回 []，
+  由上层给出「知识库未覆盖」而非强行凑 top-3
 - 索引缺失时 Retriever() 抛 FileNotFoundError，由调用方降级为无 RAG
 """
 
@@ -18,6 +23,26 @@ from .pipeline import INDEX_ROOT, get_embedder
 
 RRF_K = 60
 DEFAULT_TOP_K = 4
+
+# 轻量重排 + 相关度阈值（模块级常量，可用环境变量覆盖）
+RERANK_ENABLED = os.getenv("RAG_RERANK", "1").lower() not in {"0", "false", "off", "no"}
+RERANK_TOP_N = int(os.getenv("RAG_RERANK_TOP_N", "8"))
+MIN_RELEVANCE = float(os.getenv("RAG_MIN_RELEVANCE", "0.30"))
+_W_RRF, _W_COVERAGE, _W_META = 0.50, 0.35, 0.15
+# 理论上 RRF 最高分：向量与 BM25 均排第 1
+_RRF_MAX = 2.0 / (RRF_K + 1)
+
+# 查询词覆盖度计算时跳过的虚词/疑问词（领域词保留）
+_STOPWORDS = frozenset({
+    "的", "了", "是", "吗", "呢", "啊", "吧", "呀", "哦", "和", "与", "及", "在",
+    "有", "我", "你", "他", "她", "它", "们", "这", "那", "这个", "那个", "什么",
+    "怎么", "怎样", "如何", "哪些", "哪个", "应该", "可以", "才能", "需要", "一般",
+    "时候", "多少", "多久", "是否", "为什么", "请", "帮我", "一下", "关于", "以及",
+    "还是", "或者", "但", "但是", "如果", "因为", "所以", "就", "都", "也", "还",
+    "很", "最", "更", "能", "会", "要", "把", "被", "对", "从", "到", "里", "上",
+    "下", "中", "时", "后", "前", "内", "外", "之", "其", "为", "以", "于", "而",
+    "且", "或", "等", "个", "种", "条", "次", "位", "有没有", "怎么样",
+})
 
 
 @dataclass
@@ -43,6 +68,43 @@ def _tokenize(text: str) -> list[str]:
         return ascii_words + bigrams
 
 
+def _clean_tokens(tokens: list[str]) -> set[str]:
+    """内容词集合：归一化小写，去标点、虚词与单个汉字（子串匹配噪声过大）。"""
+    out: set[str] = set()
+    for tok in tokens:
+        t = tok.strip().lower()
+        if not t or t in _STOPWORDS:
+            continue
+        if all(not ch.isalnum() for ch in t):
+            continue
+        if len(t) == 1 and "\u4e00" <= t <= "\u9fff":
+            continue
+        out.add(t)
+    return out
+
+
+def _query_tokens(text: str) -> set[str]:
+    """查询词集合（BM25 与重排覆盖率共用同一口径）。"""
+    return _clean_tokens(_tokenize(text))
+
+
+def _coverage(tokens: set[str], haystack: str) -> float:
+    """查询词在 haystack 中的覆盖率 [0,1]；空查询词集返回 0（无法证明相关）。"""
+    if not tokens:
+        return 0.0
+    low = haystack.lower()
+    return sum(1 for t in tokens if t in low) / len(tokens)
+
+
+def _relevance(query: str, row: dict, rrf_score: float, q_tokens: set[str] | None = None) -> float:
+    """零依赖轻量重排分 [0,1]：RRF 绝对分 + 查询词覆盖率 + 标题/类目加权。"""
+    tokens = q_tokens if q_tokens is not None else _query_tokens(query)
+    rrf_abs = min(1.0, rrf_score / _RRF_MAX)
+    cov = _coverage(tokens, f"{row['text']}")
+    meta = _coverage(tokens, f"{row['title']} {row['category']}")
+    return _W_RRF * rrf_abs + _W_COVERAGE * cov + _W_META * meta
+
+
 class _BM25:
     def __init__(self, tokenized_docs: list[list[str]], k1: float = 1.5, b: float = 0.75):
         self.k1 = k1
@@ -62,8 +124,8 @@ class _BM25:
         self.idf = {tok: math.log(1 + (n - f + 0.5) / (f + 0.5)) for tok, f in df.items()}
 
     def search(self, query: str, top_n: int) -> list[int]:
-        """返回按得分降序排列的文档下标（只取前 top_n）。"""
-        q_tokens = _tokenize(query)
+        """返回按得分降序排列的文档下标（只取前 top_n）；查询词先过滤虚词/单字噪声。"""
+        q_tokens = _query_tokens(query)
         scores = [0.0] * len(self.doc_freqs)
         for tok in q_tokens:
             idf = self.idf.get(tok)
@@ -102,15 +164,16 @@ class Retriever:
 
     def retrieve(self, query: str, top_k: int | None = None) -> list[Hit]:
         k = top_k or self.top_k
+        pool = max(k * 2, RERANK_TOP_N) if RERANK_ENABLED else k * 2
         # 向量检索：优先 LanceDB ANN，失败时余弦暴力兜底（种子规模可接受）
         vec = self.embedder.embed([query])[0]
         try:
-            vec_rank = [self._row_index(h["id"]) for h in self._table.search(vec).limit(k * 2).to_list()]
+            vec_rank = [self._row_index(h["id"]) for h in self._table.search(vec).limit(pool).to_list()]
         except Exception as exc:
             print(f"[rag] ANN 检索失败，改用暴力: {exc}")
-            vec_rank = self._brute_force(vec, k * 2)
+            vec_rank = self._brute_force(vec, pool)
 
-        bm25_rank = self.bm25.search(query, k * 2)
+        bm25_rank = self.bm25.search(query, pool)
 
         # RRF 融合
         rrf: dict[int, float] = {}
@@ -122,7 +185,16 @@ class Retriever:
         if not rrf:
             return []
 
-        fused = sorted(rrf.items(), key=lambda kv: kv[1], reverse=True)[:k]
+        fused = sorted(rrf.items(), key=lambda kv: kv[1], reverse=True)[: RERANK_TOP_N if RERANK_ENABLED else k]
+
+        if RERANK_ENABLED:
+            q_tokens = _query_tokens(query)
+            rel = {idx: _relevance(query, self.rows[idx], score, q_tokens) for idx, score in fused}
+            fused = sorted(fused, key=lambda kv: rel[kv[0]], reverse=True)
+            fused = [(idx, rel[idx]) for idx, _ in fused if rel[idx] >= MIN_RELEVANCE][:k]
+        else:
+            fused = fused[:k]
+
         return [
             Hit(
                 score=score,

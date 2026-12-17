@@ -56,7 +56,12 @@ export function OrderDetailCard({
     <div className="absolute right-0 top-0 z-20 h-full w-72 border-l border-slate-200 bg-white shadow-xl">
       <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
         <h3 className="text-sm font-semibold text-slate-700">订单详情</h3>
-        <button onClick={onClose} className="rounded p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-600">
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="关闭订单详情"
+          className="rounded p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-600"
+        >
           ✕
         </button>
       </div>

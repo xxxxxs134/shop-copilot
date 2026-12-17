@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { MarkdownText } from './MarkdownText';
 import { MessageActions } from './MessageActions';
 import { EmpathyBanner, IntentChip } from './IntentChip';
@@ -11,7 +12,7 @@ import type { IntentInfo } from '@/lib/intentClient';
  * user 侧气泡上方渲染意图 chip（意图来自 router 节点，与实际分流同源；老会话消息无 intent → 不渲染）。
  * 情绪增强：user 侧 chip 下渲染实体标签 + 情绪徽章；assistant 侧回复上方渲染负向情绪共情 banner。
  */
-export function MessageBubble({
+export const MessageBubble = memo(function MessageBubble({
   role,
   text,
   isLast,
@@ -53,4 +54,4 @@ export function MessageBubble({
       </div>
     </div>
   );
-}
+});

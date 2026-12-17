@@ -42,7 +42,7 @@ export function MessageActions({
   }
 
   return (
-    <div className="mt-1.5 flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
+    <div className="mt-1.5 flex items-center gap-1 opacity-100 transition focus-within:opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100">
       <button
         type="button"
         onClick={handleCopy}

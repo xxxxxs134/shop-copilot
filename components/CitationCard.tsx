@@ -35,6 +35,7 @@ export function CitationCard({
       <div className="fixed inset-0 z-40 bg-ink/20 backdrop-blur-sm" onClick={onClose} aria-hidden />
       <div
         role="dialog"
+        aria-modal="true"
         aria-label={`引用来源 [${index}]`}
         className="fixed bottom-6 right-6 z-50 w-80 max-w-[calc(100vw-3rem)] rounded-card border border-line bg-surface p-4 shadow-xl"
       >

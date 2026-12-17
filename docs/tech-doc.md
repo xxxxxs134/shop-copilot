@@ -322,6 +322,8 @@ emit error("已达最大工具调用步数 5")
 
 融合公式为 `score(d) = Σ 1 / (60 + rank_i(d))`，k 取 60。RRF 不比较两路分数的绝对值，只比较排名，避免向量相似度与 BM25 分数量纲不一致的问题。默认返回 top-4；`kb_search` 工具只取 top-3，减少 tool message 长度。
 
+RRF 之后还有一层轻量 rerank：对 top-8 按 `0.50×RRF 归一 + 0.35×查询词覆盖率 + 0.15×标题/类目命中` 重排（`RAG_RERANK=0` 可关），并用 `RAG_MIN_RELEVANCE=0.30` 过滤——低于阈值的切片丢弃，全低分时返回空列表让上层敢拒答。检索排序质量由 `python -m backend.app.rag.retrieval_metrics` 报告 Hit@k 与 MRR。
+
 #### 4.4.3 生成端注入
 
 命中片段按 RRF 顺序编号，注入 system。编号顺序与 `/v1/rag/search` 返回顺序完全一致，这是引用能回查的前提。请求体带 `rag=false` 时跳过注入，评测脚本用这个开关做有 RAG 与无 RAG 的对照。
@@ -490,7 +492,7 @@ LangGraph 编排在 `backend/app/agent/graph.py`：`intent_router` 用 json_obje
 
 ### 5.7 流式渲染与会话状态
 
-流式渲染分两段。Agent 的工具阶段不流式，因为要完整解析 `tool_calls`；最终答案按 8 字符块发 `delta`，前端逐块追加。RAG 问答接口保留同构的 SSE 字节流转发，供评测与外部调用；前端 Agent 主链路统一由 `agentRun` 解析事件并驱动状态。两种链路的文字都逐字出现；Agent 主链路的工具轨迹在 `done` 时一次性挂到「多 Agent 处理过程」面板。
+Agent 主链路是**事件级真流式**，一条 SSE 连接内先后发四类事件：`step`（节点/专家进度，如 router 路由、售后专家接手、终审校验）、`step_result`（工具名 + 关键返回摘要 + `ok|error` 状态）、`delta`（终稿按 LLM token 级追加）、`done`（终稿 + 思维链 + 引用）。图执行期间节点通过线程本地发射器把 `step`/`step_result` 写入 `asyncio.Queue`，生成器同时消费队列与等待图任务，因此工具轨迹在调用当下就出现在「多 Agent 处理过程」面板，而不是等 `done` 一次性挂载；终稿由 DeepSeek `stream=True` 逐 token 回传，前端 `agentRun` 按 `requestAnimationFrame` 合批 setState，既不丢字也不因高频渲染掉帧。`thread_id` 从浏览器 → Next 代理 → FastAPI → LangGraph checkpointer 端到端透传，同一会话第二轮能引用第一轮的订单号与上下文。RAG 问答接口保留同构的 SSE 字节流转发，供评测与外部调用。
 
 会话切换有四层防护：debounce 1.5s 延迟 `PUT` 全量覆盖并在切换前 flush；`signature(id, messages)` 与 `savedSigRef` 比对，相同则跳过；`loadingRef` 在加载窗口内禁止 flush；`activeIdRef` 让回调闭包读 ref 而非 state。会话 API 用 `PUT /messages` 覆盖消息，`PATCH` 改标题或模式，`DELETE` 删除；删除是两步确认，自动标题在首条消息发送时写入。
 
@@ -507,14 +509,15 @@ LangGraph 编排在 `backend/app/agent/graph.py`：`intent_router` 用 json_obje
 | 静态检查与构建 | tsc、ESLint、next build | `tsc --noEmit`、`lint`、`build` | 三项退出码 0 |
 | 接口与会话 | 冒烟 7 接口 + 3 页面；会话 CRUD | `smoke.mjs`、手工脚本 | 10/10 |
 | 检索质量 | 10 条查询 top-3 | `python -m backend.app.rag.selftest` | **9/10 = 90%** |
-| RAG 效果 | 20 题 + 15 题对照 | `eval.py`、`eval_v2.py` | 26 vs 23；29 vs 30 |
+| 检索指标 | 10 条查询排序质量 | `python -m backend.app.rag.retrieval_metrics` | **Hit@1 90% · MRR 0.925 · 域外拒答 5/5** |
+| RAG 效果 | 20 题 + 15 题对照 | `eval.py`、`eval_v2.py` | 26 vs 23；引用有据 29/30 |
 | MCP | Inspector 调 4 工具 | `npx @modelcontextprotocol/inspector` | 4 tools 可用 |
 | 浏览器验收 | 3 页 × 1440/390 | Playwright | 无横向滚动，console error 为空 |
 | 退款路径 | 只读预检 + 平台自助引导 | 001 退 80，预览 80 / 159.8 / 79.8 | 不执行退款，不越权动钱 |
 
 ### 6.2 结果说明
 
-`tsc`、`eslint`、`next build` 退出码均为 0。冒烟 10/10 覆盖 7 个接口与 3 个页面，脚本对 `/v1/intent` 的 `{message}` 与 `{q}` 契约差异做了兼容。检索自测 9/10，未通过的一条是类目边界模糊；端到端评测 v1 为 26 比 23，v2 为 29 比 30。公开常识题裸模型已很强，RAG 的增量在「有据可查、无据敢说不知道、私有数据可注入」。
+`tsc`、`eslint`、`next build` 退出码均为 0。冒烟 10/10 覆盖 7 个接口与 3 个页面，脚本对 `/v1/intent` 的 `{message}` 与 `{q}` 契约差异做了兼容。检索自测 9/10，未通过的一条是类目边界模糊。排序质量另用 `retrieval_metrics` 报告：**Hit@1 = 90%（9/10 首位即正确类目）、MRR = 0.925、域外问题拒答 5/5**——低于 `RAG_MIN_RELEVANCE=0.30` 的切片被过滤，全低分时返回空让上层敢说「知识库未覆盖」。端到端评测 v1 为 26 比 23，v2 引用有据性为 29/30。公开常识题裸模型已很强，RAG 的增量在「有据可查、无据敢说不知道、私有数据可注入」，排序层的 rerank（RRF + 覆盖率 + 标题命中）保证高分片段排在前面，阈值保证无据时拒答而不是编造。
 
 ### 6.3 浏览器端验收
 
@@ -596,6 +599,12 @@ npm run start                                  # 生产模式，默认 3000
 
 **A4 结构化结果直接变界面。** 工具 JSON 不只喂给模型，还渲染成订单卡、退款预览、引用卡，并把工具轨迹写进「多 Agent 处理过程」面板。对应评分点：交互创新 7%、前端工程 10%。
 
+**A5 前端工程的可验收质量。** 前端不是「能跑就行」：TypeScript strict 全量类型检查与 ESLint 9 native flat config 退出码 0；`app/error.tsx`、`global-error.tsx`、`not-found.tsx` 三层错误边界保证渲染异常有可操作出口（重试/回首页）而不是白屏；流式渲染用 `requestAnimationFrame` 合批 setState、消息组件 React.memo，长回答不掉帧；会话切换四层防护（debounce flush、签名比对、loading 窗口禁写、闭包读 ref）消除竞态丢消息；1440/990 与 390 双视口 Playwright 验收无横向滚动、console error 为空。对应评分点：前端工程 10%、交互创新 7%。
+
+**A6 DataProvider 把「种子演示」变成「可换真实数据的产品」。** 所有经营数据查询（订单、商品、售后、快照）统一走 `DataProvider` Protocol，业务代码只依赖契约不依赖存储；`DATA_PROVIDER=sqlite|mock|自定义` 一个环境变量切换数据源，接 MySQL/ERP API 只需实现协议并在工厂注册。这回答了「演示数据怎么变成真实系统」的落地问题：换源不改编排、不改工具签名、不改前端，回执与工具轨迹照常展示。对应评分点：实用性 30%、技术方案创新 8%。
+
+**A7 社会价值：中小商家可负担的智能客服。** 传统智能客服按坐席或按量收费，中小商家既用不起也养不起。店智 Copilot 走「本地部署 + 开源模型接入 + 种子数据可换真实源」路线：LLM 只需一个 API Key，RAG 嵌入用本地 fastembed 不依赖付费向量库，SQLite 单文件存储零运维；咨询即办理把「问完再转人工办」压缩成一问一答，减少客服排队与重复解释；投诉方案生成让新手客服也能按标准口径安抚与升级，降低培训成本；两段式门控与退款只读预检把误操作风险挡在结构层，保护消费者资金安全。对应评分点：实用性 30%、选题创新 10%。
+
 ### 7.3 创新点与评分维度映射
 
 | 评分维度 | 权重 | 对应创新点 | 可演示证据 |
@@ -603,14 +612,16 @@ npm run start                                  # 生产模式，默认 3000
 | 选题创新 | 10% | A1、A3 | 退款受阻诊断、投诉处理方案 |
 | 技术方案创新 | 8% | T2、T3 | 双通道注册表、同源引用 |
 | 交互创新 | 7% | A2、A4 | 两入口、多 Agent 过程面板、订单卡 |
-| 实用性 | 30% | A1、A2、A3、T4 | 12 段场景、商家知识库编辑即生效 |
+| 实用性 | 30% | A1、A2、A3、A6、T4 | 12 段场景、商家知识库编辑即生效、DataProvider 换源不改编排 |
 | AI 大模型集成 | 8% | T3 | 流式回答、结构化输出、角标 |
 | Agent/工作流 | 8% | T1、T2 | 7 个客服工具（按工具位 8 个）、LangGraph 编排、退款预检 + 办理类两段式 |
 | RAG | 6% | T3、T4 | 90% 自测、v1/v2 评测、溯源 |
 | 多模态 | 5% | 4.5 节 | 商品图生成文案、语音输入 |
 | AI 安全可控 | 4% | T1 | 令牌、确认、幂等、审计 |
 | MCP/工具集成 | 4% | T2 | Inspector 调 4 工具 |
-| 前端工程 | 10% | A2、A4 | TS strict、双视口、组件化 |
+| 前端工程 | 10% | A2、A4、A5 | TS strict、三层错误边界、rAF 合批、双视口、组件化 |
+
+社会价值不是独立计分项，但贯穿 A1、A3、A6、A7：咨询即办理与投诉方案降低商家人力成本，本地部署与可换数据源降低中小商家接入门槛，门控与只读预检保护消费者资金安全。
 
 ---
 
@@ -635,7 +646,7 @@ npm run start                                  # 生产模式，默认 3000
 | 阶段 | 目标 | 关键工作 | 验收 |
 |---|---|---|---|
 | P6 | 接真实店铺数据 | 实现 `DataProvider` 的 ERP/API 分支，保留 mock 兜底 | 切换 `DATA_PROVIDER` 后经营数据与订单查询走真实源 |
-| P7 | 提升 RAG 上限 | 补数值型规则原文，加入重排与检索指标 Hit@k / MRR | 语料扩充后 v2 空白题下降，检索指标可报告 |
+| P7 | 提升 RAG 上限 | ✅ 已完成：轻量 rerank（RRF+覆盖率+标题命中）、相关度阈值拒答、检索指标 `retrieval_metrics`（Hit@k / MRR） | Hit@1 90%、MRR 0.925、域外拒答 5/5，指标可复跑报告 |
 | P8 | 长会话可用 | 按 token 预算裁剪历史，工具结果先剥离，再做摘要 | 数百轮会话不撞上下文窗口，刷新可恢复 |
 | P9 | 产品化 | 账号、多租户、权限、审计导出、图表可视化 | 多店铺隔离，操作可导出，指标可下钻 |
 

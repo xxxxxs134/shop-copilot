@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MessageBubble } from './MessageBubble';
 import { AgentSteps } from './AgentSteps';
 import { ThoughtChain } from './ThoughtChain';
@@ -12,7 +12,7 @@ import { CitationCard } from './CitationCard';
 import { OrderDetailCard } from './OrderDetailCard';
 import { EscalationCard } from './EscalationCard';
 import { EscalateDialog } from './EscalateDialog';
-import { runAgentStream } from '@/lib/agentRun';
+import { runAgentStream, type AgentRunState } from '@/lib/agentRun';
 import { requestEscalation, type EscalationData } from '@/lib/escalateClient';
 import { useSessions, DEFAULT_TITLE } from '@/lib/useSessions';
 import { ragSearch, type AgentMessage, type CitationSource } from '@/lib/sessionsClient';
@@ -31,6 +31,74 @@ interface SpeechRecognitionLike {
   start: () => void;
   stop: () => void;
 }
+
+/** 失败的一轮：保存用户输入 + 发送时历史 + 会话线程，供「重试」真正重发 */
+interface FailedTurn {
+  text: string;
+  history: Array<{ role: string; content: string }>;
+  threadId?: string;
+}
+
+/** 前端消息 id：同一页面生命周期内唯一，重试/重新生成删尾重建时避免 React 复用旧 key */
+let messageSeq = 0;
+function nextMessageId(): string {
+  messageSeq += 1;
+  return `m-${Date.now().toString(36)}-${messageSeq}`;
+}
+
+/**
+ * 列表 key：新消息用稳定 id；老会话（历史数据无 id）退化为 role+index。
+ * 取舍：消息只在尾部追加或删尾重试，历史位置稳定，index 组合不会错位；
+ * 且不改写老数据，避免加载老会话时多触发一次无意义保存。
+ */
+function messageKey(m: AgentMessage, index: number): string {
+  return m.id ?? `${m.role}-${index}`;
+}
+
+/** 稳定空回调（非末条消息的 memo 气泡不因回调身份变化重渲染） */
+function noop() {}
+
+/** router 意图 → IntentInfo（chip 用）；order_id 用正则补实体标签 */
+function buildIntentInfo(router: RouterInfo, text: string): IntentInfo {
+  const m = text.match(/SO\d{11}/);
+  return {
+    intent: router.intent,
+    target: 'agent',
+    reason: `路由置信度 ${(router.confidence ?? 0).toFixed(2)}`,
+    sentiment: router.sentiment ?? undefined,
+    ...(m ? { entities: { order_id: m[0] } } : {}),
+  };
+}
+
+/** 从后往前找最后一条非空 user 文本（引用溯源回退用） */
+function findLastUserText(messages: AgentMessage[]): string | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role !== 'user') continue;
+    const trimmed = m.content.trim();
+    return trimmed || null;
+  }
+  return null;
+}
+
+/**
+ * 单条消息的处理过程面板（保证同一时刻只出现一个，消灭 AgentSteps + ThoughtChain 双面板）。
+ * - 新契约流式：ThoughtChain 实时渐进（step / step_result），streaming 自动展开
+ * - done 后：只渲染 ThoughtChain；旧数据无 thoughtChain 时才回退 AgentSteps
+ */
+const MessageProcess = memo(function MessageProcess({
+  message,
+  streaming,
+}: {
+  message: AgentMessage;
+  streaming: boolean;
+}) {
+  const chain = message.thoughtChain ?? [];
+  const steps = message.steps ?? [];
+  if (chain.length > 0) return <ThoughtChain steps={chain} streaming={streaming} />;
+  if (steps.length > 0) return <AgentSteps steps={steps} />;
+  return null;
+});
 
 /**
  * 聊天主窗口（客户视角，多 Agent 客服）
@@ -58,6 +126,14 @@ export function ChatWindow() {
   const [agentMessages, setAgentMessages] = useState<AgentMessage[]>([]);
   const [agentStreaming, setAgentStreaming] = useState(false);
   const [agentError, setAgentError] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  // 失败轮次（state 而非 ref：render 期不读 ref，重试按钮状态可随渲染更新）
+  const [failedTurn, setFailedTurn] = useState<FailedTurn | null>(null);
+  // rAF 合批：同一帧多个 delta 只落一次 setState，避免每 token 全量刷列表
+  const pendingRunRef = useRef<{ id: string; state: AgentRunState } | null>(null);
+  const rafRef = useRef<number | null>(null);
+  // 供稳定回调 handleCite 读取最新消息（不把 agentMessages 放进依赖）
+  const messagesRef = useRef<AgentMessage[]>([]);
   const abortRef = useRef<AbortController | null>(null);
 
   // ── 订单号检测（useMemo 派生，不触发 setState-in-effect）──
@@ -91,6 +167,7 @@ export function ChatWindow() {
                   .join('')
               : '';
         return {
+          ...(typeof m.id === 'string' && m.id ? { id: m.id } : {}),
           role: m.role === 'assistant' ? 'assistant' : 'user',
           content,
           ...(typeof m.intent === 'object' && m.intent !== null
@@ -107,9 +184,11 @@ export function ChatWindow() {
             : {}),
         };
       });
+      setFailedTurn(null);
       setAgentMessages(normalized);
     },
     onSessionClosed: () => {
+      setFailedTurn(null);
       setAgentMessages([]);
     },
   });
@@ -128,10 +207,19 @@ export function ChatWindow() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 消息变化 → debounce 保存（hook 内部 1.5s + 签名守卫）
+  // 消息变化 → 同步 ref + debounce 保存（hook 内部 1.5s + 签名守卫）
   useEffect(() => {
+    messagesRef.current = agentMessages;
     notifyChanged();
   }, [agentMessages, notifyChanged]);
+
+  // 卸载时取消未执行的合批帧并中止在途流
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      abortRef.current?.abort();
+    };
+  }, []);
 
   // ── 预填查询（从工作台/数据页跳转时，一次性）──
   const prefillDone = useRef(false);
@@ -185,26 +273,18 @@ export function ChatWindow() {
   const [citeLoading, setCiteLoading] = useState(false);
   const citeCacheRef = useRef(new Map<string, CitationSource[]>());
 
-  function lastUserText(): string | null {
-    for (let i = agentMessages.length - 1; i >= 0; i--) {
-      const m = agentMessages[i];
-      if (m.role !== 'user') continue;
-      const trimmed = m.content.trim();
-      return trimmed || null;
-    }
-    return null;
-  }
-
-  async function handleCite(n: number) {
+  /** 引用溯源（稳定回调：memo 气泡依赖引用稳定；经 messagesRef 读最新消息） */
+  const handleCite = useCallback(async (n: number) => {
+    const messages = messagesRef.current;
     // 优先使用当前消息存储的知识库命中（agent 路径 [n] 引用溯源）
-    const lastMsg = agentMessages[agentMessages.length - 1];
+    const lastMsg = messages[messages.length - 1];
     if (lastMsg?.kbHits && lastMsg.kbHits.length > 0) {
       setCitation({ n, sources: lastMsg.kbHits });
       return;
     }
 
     // 回退：调用 ragSearch（兼容旧 RAG 路径 / 无 kbHits 时）
-    const q = lastUserText();
+    const q = findLastUserText(messages);
     if (!q) return;
     const cached = citeCacheRef.current.get(q);
     if (cached) {
@@ -223,7 +303,15 @@ export function ChatWindow() {
     } finally {
       setCiteLoading(false);
     }
-  }
+  }, []);
+
+  /** 传给 memo 气泡的稳定 onCite */
+  const onCite = useCallback(
+    (n: number) => {
+      void handleCite(n);
+    },
+    [handleCite],
+  );
 
   // ── 多模态：语音输入 + 图片上传 ──
   const [listening, setListening] = useState(false);
@@ -238,52 +326,102 @@ export function ChatWindow() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const generating = agentStreaming;
-  const busy = generating || visionLoading || sessions.busy;
+  const busy = generating || visionLoading || sessions.busy || retrying;
 
-  // ── Agent 单轮执行（handleSubmit / regenerateAgent 共用）──
+  // ── Agent 单轮执行（handleSubmit / regenerateAgent / 重试共用）──
+  /** 把合批后的流式状态写到最后一条 assistant（按 id 校验，防止会话切换后写串） */
+  const applyRunState = useCallback((assistantId: string, st: AgentRunState) => {
+    setAgentMessages((prev) => {
+      const next = [...prev];
+      // 路由意图回填到本轮 user 消息（done 时随 routerInfo 到达）
+      if (st.routerInfo) {
+        for (let i = next.length - 1; i >= 0; i--) {
+          const m = next[i];
+          if (m.role === 'user' && !m.intent) {
+            next[i] = { ...m, intent: buildIntentInfo(st.routerInfo, m.content) };
+            break;
+          }
+        }
+      }
+      const lastIndex = next.length - 1;
+      const last = next[lastIndex];
+      if (!last || last.role !== 'assistant' || last.id !== assistantId) return prev;
+      next[lastIndex] = {
+        ...last,
+        role: 'assistant',
+        content: st.text,
+        steps: st.steps,
+        thoughtChain: st.thoughtChain,
+        kbHits: st.kbHits,
+      };
+      return next;
+    });
+  }, []);
+
+  /** 立即落盘待处理的合批状态（done / error / abort 时保证不丢最后一帧） */
+  const flushRunState = useCallback(() => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    const pending = pendingRunRef.current;
+    pendingRunRef.current = null;
+    if (pending) applyRunState(pending.id, pending.state);
+  }, [applyRunState]);
+
+  /** rAF 合批：同一帧内的多个 delta / step 事件只触发一次 setState */
+  const scheduleRunState = useCallback(
+    (assistantId: string, st: AgentRunState) => {
+      pendingRunRef.current = { id: assistantId, state: st };
+      if (rafRef.current !== null) return;
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null;
+        const pending = pendingRunRef.current;
+        pendingRunRef.current = null;
+        if (pending) applyRunState(pending.id, pending.state);
+      });
+    },
+    [applyRunState],
+  );
+
   async function runAgentTurn(
     text: string,
     history: Array<{ role: string; content: string }>,
     threadId?: string,
   ) {
     setAgentError(null);
+    setFailedTurn(null);
     setAgentStreaming(true);
     const abort = new AbortController();
     abortRef.current = abort;
-    setAgentMessages((prev) => [...prev, { role: 'assistant', content: '', steps: [], thoughtChain: [], kbHits: [] }]);
+    const assistantId = nextMessageId();
+    setAgentMessages((prev) => [
+      ...prev,
+      {
+        id: assistantId,
+        role: 'assistant',
+        content: '',
+        steps: [],
+        thoughtChain: [],
+        kbHits: [],
+      },
+    ]);
     try {
       await runAgentStream(
         text,
         history,
-        (st) =>
-          setAgentMessages((prev) => {
-            const next = [...prev];
-            // 路由意图回填到本轮 user 消息（done 时随 routerInfo 到达）
-            if (st.routerInfo) {
-              for (let i = next.length - 1; i >= 0; i--) {
-                const m = next[i];
-                if (m.role === 'user' && !m.intent) {
-                  next[i] = { ...m, intent: buildIntentInfo(st.routerInfo, m.content) };
-                  break;
-                }
-              }
-            }
-            const last = next[next.length - 1];
-            next[next.length - 1] = {
-              ...last,
-              role: 'assistant',
-              content: st.text,
-              steps: st.steps,
-              thoughtChain: st.thoughtChain,
-              kbHits: st.kbHits,
-            };
-            return next;
-          }),
-        (msg) => setAgentError(msg),
+        (st) => scheduleRunState(assistantId, st),
+        (msg) => {
+          // 记录失败轮次：点「重试」时用同一用户输入 + 原历史真正重新发送
+          setFailedTurn({ text, history, threadId });
+          setAgentError(msg);
+        },
         abort.signal,
         threadId ?? sessions.activeId ?? undefined,
       );
     } finally {
+      // done / error / abort 后确保最后一次合批状态落地
+      flushRunState();
       setAgentStreaming(false);
       abortRef.current = null;
     }
@@ -302,20 +440,6 @@ export function ChatWindow() {
     void runAgentTurn(lastUser.content, history);
   }
 
-  // ── 意图回填（chip）：来自 router 节点，与实际分流同源，杜绝标签打架 ──
-
-  /** router 意图 → IntentInfo（chip 用）；order_id 用正则补实体标签 */
-  function buildIntentInfo(router: RouterInfo, text: string): IntentInfo {
-    const m = text.match(/SO\d{11}/);
-    return {
-      intent: router.intent,
-      target: 'agent',
-      reason: `路由置信度 ${(router.confidence ?? 0).toFixed(2)}`,
-      sentiment: router.sentiment ?? undefined,
-      ...(m ? { entities: { order_id: m[0] } } : {}),
-    };
-  }
-
   /** 发送一段文本：输入框提交与演示向导「开始」共用同一条路径 */
   async function submitText(raw: string) {
     const text = raw.trim();
@@ -329,7 +453,7 @@ export function ChatWindow() {
       threadId = created.id;
     }
     const history = agentMessages.map((m) => ({ role: m.role, content: m.content }));
-    setAgentMessages((prev) => [...prev, { role: 'user', content: text }]);
+    setAgentMessages((prev) => [...prev, { id: nextMessageId(), role: 'user', content: text }]);
     await runAgentTurn(text, history, threadId);
   }
 
@@ -416,6 +540,8 @@ export function ChatWindow() {
       setVisionResult(data);
       if (data.title) setInput(data.title);
     } catch (err) {
+      // 图片识别错误与 agent 轮次无关：清掉失败轮次，避免「重试」误重发上一轮
+      setFailedTurn(null);
       setAgentError(err instanceof Error ? err.message : '图片识别失败');
     } finally {
       setVisionLoading(false);
@@ -425,9 +551,30 @@ export function ChatWindow() {
 
   // ── 错误展示（三来源合并）──
   const displayError = agentError || sessions.error;
-  function retryError() {
+  /** 有失败轮次才显示「重试」（真正重发）；其余错误只提供「知道了」关闭提示 */
+  const canRetryAgent = Boolean(agentError && failedTurn);
+
+  async function retryError() {
+    if (retrying || agentStreaming) return;
     if (agentError) {
+      const failed = failedTurn;
+      if (!failed) {
+        setAgentError(null);
+        return;
+      }
+      setRetrying(true);
       setAgentError(null);
+      // 移除失败的那条 assistant 占位/残片，再按保存的用户输入 + 原历史重跑
+      setAgentMessages((prev) =>
+        prev.length > 0 && prev[prev.length - 1].role === 'assistant'
+          ? prev.slice(0, -1)
+          : prev,
+      );
+      try {
+        await runAgentTurn(failed.text, failed.history, failed.threadId);
+      } finally {
+        setRetrying(false);
+      }
       return;
     }
     sessions.clearError();
@@ -534,10 +681,14 @@ export function ChatWindow() {
             </div>
           </header>
 
-          {/* 消息列表 */}
+          {/* 消息列表（aria-live 朗读新回复；流式期间 aria-busy 提示读屏等待） */}
           <div
             ref={scrollRef}
             onScroll={handleScroll}
+            role="log"
+            aria-live="polite"
+            aria-busy={agentStreaming}
+            aria-label="对话消息"
             className="min-h-0 flex-1 overflow-y-auto"
           >
             <div
@@ -551,25 +702,24 @@ export function ChatWindow() {
               {/* 消息列表 */}
               {mode === 'agent' && (
                 <>
-                  {agentMessages.map((m, i) => (
-                    <div key={i} className="space-y-2">
-                      {m.steps && m.steps.length > 0 && (
-                        <AgentSteps steps={m.steps} />
-                      )}
-                      {m.thoughtChain && m.thoughtChain.length > 0 && (
-                        <ThoughtChain steps={m.thoughtChain} />
-                      )}
-                      <MessageBubble
-                        role={m.role}
-                        text={m.content}
-                        isLast={i === agentMessages.length - 1}
-                        busy={generating}
-                        onCite={(n) => void handleCite(n)}
-                        onRegenerate={regenerateAgent}
-                        intent={m.intent}
-                      />
-                    </div>
-                  ))}
+                  {agentMessages.map((m, i) => {
+                    const isLast = i === agentMessages.length - 1;
+                    const isLive = agentStreaming && isLast;
+                    return (
+                      <div key={messageKey(m, i)} className="space-y-2">
+                        <MessageProcess message={m} streaming={isLive} />
+                        <MessageBubble
+                          role={m.role}
+                          text={m.content}
+                          isLast={isLast}
+                          busy={isLive}
+                          onCite={onCite}
+                          onRegenerate={isLast ? regenerateAgent : noop}
+                          intent={m.intent}
+                        />
+                      </div>
+                    );
+                  })}
                   {agentStreaming && !agentMessages[agentMessages.length - 1]?.content && (
                     <div className="flex items-center gap-2 text-sm text-ink-subtle">
                       <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-ink-subtle" />
@@ -587,19 +737,23 @@ export function ChatWindow() {
           </div>
 
 
-          {/* 错误内联提示（生成错误 / 会话错误合并） */}
-          {displayError && (
-            <div className="mx-auto w-full max-w-3xl px-4 pb-2">
+          {/* 错误内联提示（生成错误 / 会话错误合并；重试期间保留提示并展示 loading 态） */}
+          {(displayError || retrying) && (
+            <div className="mx-auto w-full max-w-3xl px-4 pb-2" role="alert">
               <div className="rounded-card border border-red-200 bg-red-50 px-4 py-3 text-sm text-danger">
-                <p className="font-medium">出错了</p>
-                <p className="mt-1 break-words">{displayError}</p>
+                <p className="font-medium">{retrying ? '正在重试' : '出错了'}</p>
+                <p className="mt-1 break-words">
+                  {displayError ?? '正在重新发送上一条消息…'}
+                </p>
                 <Button
                   variant="ghost"
                   size="sm"
-                  onClick={retryError}
+                  onClick={() => void retryError()}
+                  disabled={retrying || agentStreaming}
+                  aria-busy={retrying}
                   className="mt-2 px-0 text-danger hover:bg-transparent hover:text-red-700"
                 >
-                        {agentError || sessions.error ? '重试' : '知道了'}
+                  {retrying ? '重试中…' : canRetryAgent ? '重试' : '知道了'}
                 </Button>
               </div>
             </div>

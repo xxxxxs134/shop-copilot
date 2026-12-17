@@ -1,11 +1,12 @@
 /**
  * Agent 模式 SSE 客户端
  *
- * 协议（与 backend/app/agent/graph.py 对齐）：
- *   data: {"type":"step","tool":"...","args":{...}}            — 工具开始
- *   data: {"type":"step_result","tool":"...","summary":"..."}  — 工具结果
- *   data: {"type":"delta","text":"..."}                        — 流式文本片段
- *   data: {"type":"done","citations":[...]}                    — 结束
+ * 协议（与 backend/app/agent/graph.py 对齐，新旧字段双兼容）：
+ *   data: {"type":"step","agent":"...","detail":"..."}         — 节点进度（新契约）
+ *   data: {"type":"step","tool":"...","args":{...}}            — 工具开始（旧契约，保留）
+ *   data: {"type":"step_result","tool":"...","summary":"...","status":"ok|error"} — 工具结果
+ *   data: {"type":"delta","content":"..."} / {"type":"delta","text":"..."}        — 流式文本片段
+ *   data: {"type":"done","citations":[...],...}                — 结束
  *   data: {"type":"error","message":"...","code":"...","retryable":bool}  — 错误（友好文案）
  */
 
@@ -13,19 +14,28 @@ import { parseProblem, problemMessage } from './errors';
 
 export interface AgentStepEvent {
   type: 'step';
-  tool: string;
-  args: Record<string, unknown>;
+  /** 工具开始（旧契约）：tool + args */
+  tool?: string;
+  args?: Record<string, unknown>;
+  /** 节点进度（新契约）：agent + detail */
+  agent?: string;
+  detail?: string;
 }
 
 export interface AgentStepResultEvent {
   type: 'step_result';
   tool: string;
   summary: string;
+  /** 新契约：工具执行状态 ok / error；旧后端缺省视为 ok */
+  status?: string;
 }
 
 export interface AgentDeltaEvent {
   type: 'delta';
-  text: string;
+  /** 旧契约字段 */
+  text?: string;
+  /** 新契约字段（后端同批改为 content，两者兼容读取） */
+  content?: string;
 }
 
 export interface ThoughtStep {
@@ -34,6 +44,9 @@ export interface ThoughtStep {
   input?: string;
   output?: string;
   detail?: string;
+  /** 流式 step_result 工具结果（前端渐进填充用，done 后由完整 thought_chain 替换） */
+  tool?: string;
+  summary?: string;
 }
 
 /** 路由意图 + 情绪（后端 router 节点产出，chip 与实际路由同源） */
@@ -66,6 +79,20 @@ export type AgentEvent =
   | AgentDeltaEvent
   | AgentDoneEvent
   | AgentErrorEvent;
+
+/** 解析单行 SSE data；非 data 行 / 空载荷 / 非 JSON 返回 null（容错） */
+function parseLine(line: string): AgentEvent | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('data:')) return null;
+  const payload = trimmed.slice(5).trim();
+  if (!payload || payload === '[DONE]') return null;
+  try {
+    return JSON.parse(payload) as AgentEvent;
+  } catch {
+    // 忽略非 JSON 行（如心跳、注释）
+    return null;
+  }
+}
 
 /**
  * 流式调用 Agent 接口，逐事件 yield。
@@ -114,17 +141,13 @@ export async function* streamAgent(
       buffer = lines.pop() ?? '';
 
       for (const line of lines) {
-        if (!line.startsWith('data: ')) continue;
-        const payload = line.slice(6).trim();
-        if (!payload) continue;
-        try {
-          const evt = JSON.parse(payload) as AgentEvent;
-          yield evt;
-        } catch {
-          // 忽略非 JSON 行
-        }
+        const evt = parseLine(line);
+        if (evt) yield evt;
       }
     }
+    // 末尾无换行的最后一行（部分代理/服务端不补 \n）
+    const tail = parseLine(buffer);
+    if (tail) yield tail;
   } finally {
     reader.releaseLock();
   }

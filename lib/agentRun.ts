@@ -3,6 +3,12 @@
  *
  * 职责：调 streamAgent 消费 SSE，把步骤/文本增量通过回调推回组件。
  * 状态搬运（setAgentMessages）由调用方实现，本模块不持有 React 状态。
+ *
+ * 渐进式思考链：
+ *   - 新契约 step{agent, detail} → 追加节点行到 thoughtChain（流式中实时可见）
+ *   - step_result{tool, summary, status} → 落成工具结果行；
+ *     旧契约 step{tool, args} 先建 running 行，结果到达后原地更新
+ *   - done 若带完整 thought_chain 则整体替换；不带则保留流式累积，避免面板清空
  */
 
 import { streamAgent } from './agentClient';
@@ -16,6 +22,25 @@ export interface AgentRunState {
   kbHits: Array<{ title: string; category: string; text: string }>;
   /** 路由意图+情绪（done 时到达，前端回填到 user 消息 chip） */
   routerInfo?: RouterInfo;
+}
+
+/** 任意 SSE 字段值 → 可渲染字符串（后端字段偶发非 string 时兜底，避免对象直接进 JSX） */
+function asText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return '';
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+/** 工具参数摘要（流式 running 行展示用，与 AgentSteps 的 argsBrief 同口径） */
+function argsBrief(args: Record<string, unknown> | undefined): string {
+  if (!args) return '';
+  return Object.entries(args)
+    .map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`)
+    .join(' · ');
 }
 
 /**
@@ -42,22 +67,43 @@ export async function runAgentStream(
   let counter = 0;
   // 记录每个步骤的开始时刻，step_result 到达时算出耗时
   const stepStartedAt = new Map<string, number>();
+  const emit = () => onUpdate({ text, steps, thoughtChain, kbHits, routerInfo });
 
   try {
     for await (const evt of streamAgent(message, history, signal, threadId)) {
       if (evt.type === 'step') {
-        const id = `step-${counter++}`;
-        stepStartedAt.set(id, Date.now());
-        steps = [...steps, { id, tool: evt.tool, args: evt.args, done: false }];
-        onUpdate({ text, steps, thoughtChain, kbHits, routerInfo });
+        if (evt.agent) {
+          // 新契约：Agent 节点进度 → 实时写入 ThoughtChain
+          thoughtChain = [
+            ...thoughtChain,
+            { agent: asText(evt.agent), detail: asText(evt.detail) },
+          ];
+          emit();
+        } else if (evt.tool) {
+          // 旧契约：工具开始 → steps（AgentSteps 兜底）+ ThoughtChain running 行
+          const id = `step-${counter++}`;
+          stepStartedAt.set(id, Date.now());
+          steps = [...steps, { id, tool: evt.tool, args: evt.args ?? {}, done: false }];
+          thoughtChain = [
+            ...thoughtChain,
+            {
+              agent: 'tool',
+              tool: evt.tool,
+              detail: argsBrief(evt.args),
+              status: 'running',
+            },
+          ];
+          emit();
+        }
       } else if (evt.type === 'step_result') {
+        const summary = asText(evt.summary);
         const next = [...steps];
         for (let i = next.length - 1; i >= 0; i--) {
-          if (next[i].tool === evt.tool) {
+          if (next[i].tool === evt.tool && !next[i].done) {
             const startedAt = stepStartedAt.get(next[i].id);
             next[i] = {
               ...next[i],
-              summary: evt.summary,
+              summary,
               done: true,
               durationMs: startedAt === undefined ? undefined : Date.now() - startedAt,
             };
@@ -65,20 +111,50 @@ export async function runAgentStream(
           }
         }
         steps = next;
-        onUpdate({ text, steps, thoughtChain, kbHits, routerInfo });
+
+        // ThoughtChain：把最近一个同名 running 行原地改为结果；无 running 行则追加
+        const status = evt.status ?? 'ok';
+        const chain = [...thoughtChain];
+        let matched = false;
+        for (let i = chain.length - 1; i >= 0; i--) {
+          const s = chain[i];
+          if (s.agent === 'tool' && s.tool === evt.tool && s.status === 'running') {
+            chain[i] = { ...s, detail: summary, summary, status };
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) {
+          chain.push({
+            agent: 'tool',
+            tool: evt.tool,
+            detail: summary,
+            summary,
+            status,
+          });
+        }
+        thoughtChain = chain;
+        emit();
       } else if (evt.type === 'delta') {
-        text += evt.text;
-        onUpdate({ text, steps, thoughtChain, kbHits, routerInfo });
+        // 新旧字段双兼容：新契约 content，旧契约 text
+        const chunk = asText(evt.text) || asText(evt.content);
+        if (chunk) {
+          text += chunk;
+          emit();
+        }
       } else if (evt.type === 'error') {
         onError(evt.message);
         break;
       }
       if (evt.type === 'done') {
-        // 后端随 done 下发完整思考链 + 知识库命中 + 路由意图
-        thoughtChain = evt.thought_chain ?? [];
+        // 后端随 done 下发完整思考链 + 知识库命中 + 路由意图；
+        // thought_chain 缺失时保留流式累积，避免面板突然清空
+        if (evt.thought_chain && evt.thought_chain.length > 0) {
+          thoughtChain = evt.thought_chain;
+        }
         kbHits = evt.kb_hits ?? [];
         routerInfo = evt.router;
-        onUpdate({ text, steps, thoughtChain, kbHits, routerInfo });
+        emit();
         break;
       }
     }

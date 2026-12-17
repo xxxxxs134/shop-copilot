@@ -4,16 +4,23 @@
 - RTY798/ai-customer-service-agent：StateGraph + 纯函数 agent 节点 + 思考链(thought_chain) + escalation 工单
 - LoongSuite 电商客服：intent_router → presales|aftersales|clarify → response_review
 
-图结构（售前/售后分流 + 投诉升级 + 思考链留痕）：
+图结构（售前/售后分流 + 真 handoff + 投诉升级 + 终审反思 + 思考链留痕）：
     START → router → 条件边: clarify | presales | aftersales | escalation
                     clarify → END（追问）
-                    presales / aftersales → review
+                    presales → 条件边: aftersales（真 handoff）| review
+                    aftersales → review
                     escalation → review（生成工单后汇入终审）
-                    review → END
+                    review → 条件边: presales/aftersales（终审反思 1 轮）| END
 
 - 售前/售后工具集完全隔离（不同 Agent 不同能力）
-- thought_chain：每个节点留痕 {agent,status,input,output,detail}，供前端过程可视化 + 审计
-- escalation：投诉生成结构化工单（工单号/类别/紧急度/建议动作）
+- thought_chain：每个节点留痕 {agent,status,input,output,detail}，供前端过程可视化 + 审计；
+  新增字段（handoff/reflection_round）只增不删
+- handoff：router→specialist、presales→aftersales 均写入真实状态与 thought_chain
+- review：引用硬校验（缺 [n] 强制补写/反思/降级）+ 金额/单号证据一致性硬校验
+- SSE：节点与工具执行过程实时发 step/step_result，终稿按 LLM token 发 delta
+
+注：当前环境 langgraph==0.2.8，尚无 langgraph.types.Command；
+真 handoff 用「节点更新 handoff 状态 + 条件边」实现，效果等价于 Command(goto, update)。
 """
 
 from __future__ import annotations
@@ -21,16 +28,19 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import sqlite3
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, AsyncIterator, Callable, TypedDict
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 
+from . import guard
 from . import router as router_mod
-from .llm import chat, chat_json, chat_text
+from .llm import chat, chat_json, stream_text
 from .tools import REGISTRY
 
 logger = logging.getLogger("shop-copilot.agent.graph")
@@ -42,6 +52,19 @@ MAX_STEPS = 5
 # 单条工具结果进上下文的字符上限：中文 1 字 ≈ 1-2 token，4000 字 ≈ 4-8k token，
 # 足够覆盖订单详情/商品列表；真实大库（如全量订单）超限截断，防撑爆上下文。
 TOOL_RESULT_MAX_CHARS = 4000
+
+# 每轮运行的事件发射器（SSE 队列回调）；节点内直接 _emit，不阻塞图执行
+_EMITTER: ContextVar[Callable[[dict], None] | None] = ContextVar(
+    "shop_copilot_agent_emitter", default=None
+)
+
+# 售后强信号（售前节点误接时触发 presales→aftersales 真 handoff）
+_ORDER_HINT_RE = re.compile(r"(?<![A-Za-z0-9])SO\d+(?![A-Za-z0-9])")
+_AFTERSALES_STRONG = (
+    "退款", "退货", "换货", "改地址", "收货地址", "拦截物流", "拦截", "售后单",
+    "售后", "到哪", "运单", "签收", "拒收", "补发", "少件", "破损",
+)
+_AFTERSALES_HINTS = _AFTERSALES_STRONG + ("订单", "物流", "快递", "退款被拒")
 
 
 # ── 状态 ──────────────────────────────────────────────
@@ -58,11 +81,79 @@ class AgentState(TypedDict):
     escalation_ticket: dict | None   # 投诉工单
     thought_chain: list[dict]  # 思考链（节点显式累积，不用 reducer——Checkpointer 跨轮不串）
     final: str             # 终审回复（前端取这个）
+    handoff: dict | None   # 真实交接状态 {from,to,reason}
+    reflection_round: int  # 终审反思轮次（最多 1 轮）
+    review_feedback: str   # 终审缺陷反馈（反思重跑 specialist 用）
+    review_pending: bool   # 终审要求回退 specialist
+    citation_rewrite_done: bool  # 本轮是否已做强制补引用重写
+    guard_note: str        # 输入 guard 留痕
 
+
+# ── 事件发射（SSE）─────────────────────────────────────
+
+def _emit(event: dict) -> None:
+    emit = _EMITTER.get()
+    if emit is None:
+        return
+    try:
+        emit(event)
+    except Exception:  # noqa: BLE001 — 事件通道失败不能打断 Agent 主流程
+        logger.exception("SSE 事件发送失败: type=%s", event.get("type"))
+
+
+def _step(agent: str, detail: str) -> None:
+    """step 事件：节点进入 / 工具调用前（兼容字段 tool/args 一并保留）。"""
+    _emit({
+        "type": "step",
+        "agent": agent,
+        "detail": detail,
+        "tool": agent,
+        "args": {"detail": detail},
+    })
+
+
+def _step_result(tool: str, summary: str, status: str) -> None:
+    _emit({"type": "step_result", "tool": tool, "summary": summary, "status": status})
+
+
+def _delta_event(content: str) -> dict:
+    return {"type": "delta", "content": content, "text": content}
+
+
+def _emit_final_deltas(text: str, chunks: list[str] | None = None) -> str:
+    """输出 guard 后发 delta：LLM 原始 token 未改写则逐 token 发，否则整段发。"""
+    guarded = guard.mask_phone(text)
+    if not guarded:
+        return guarded
+    if chunks and "".join(chunks) == guarded:
+        for piece in chunks:
+            if piece:
+                _emit(_delta_event(piece))
+    else:
+        _emit(_delta_event(guarded))
+    return guarded
+
+
+# ── 思考链 / 摘要工具 ──────────────────────────────────
 
 def _thought(agent: str, input_: str, output: str, detail: str = "") -> dict:
     """统一思考链条目（对齐 RTY798 thought_chain）。"""
     return {"agent": agent, "status": "completed", "input": input_, "output": output, "detail": detail}
+
+
+def _handoff_thought(from_: str, to: str, input_: str, reason: str) -> dict:
+    """真实 handoff 留痕：顶层 from/to/reason + 嵌套 handoff，前端与审计均可读。"""
+    return {
+        "agent": "handoff",
+        "status": "completed",
+        "input": input_,
+        "output": f"{from_} → {to}",
+        "detail": f"handoff {from_} → {to}：{reason}",
+        "from": from_,
+        "to": to,
+        "reason": reason,
+        "handoff": {"from": from_, "to": to, "reason": reason},
+    }
 
 
 def _brief_result(result: str) -> str:
@@ -109,6 +200,27 @@ def _tool_trace(evidence: list[dict]) -> str:
     return "；".join(parts)[:300]
 
 
+def _merge_kb_hits(old: list[dict], new: list[dict]) -> list[dict]:
+    merged = list(old)
+    seen = {(h.get("title", ""), h.get("text", "")) for h in merged}
+    for hit in new:
+        key = (hit.get("title", ""), hit.get("text", ""))
+        if key not in seen:
+            merged.append(hit)
+            seen.add(key)
+    return merged
+
+
+def _tool_failed(result: str) -> bool:
+    try:
+        data = json.loads(result)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    return bool(data.get("error")) or data.get("ok") is False
+
+
 # ── 工具子集（售前/售后隔离）──────────────────────────
 
 def _tools(*names: str) -> list[Any]:
@@ -152,14 +264,64 @@ REVIEW_SYSTEM = """你是客服回复的终审员。根据客服草稿和工具�
 5. 直接输出最终回复，不要任何前缀或解释"""
 
 
+# ── 路由 / handoff 判定 ────────────────────────────────
+
+def _user_text_of(state: AgentState) -> str:
+    messages = state.get("messages") or []
+    if not messages:
+        return ""
+    content = messages[-1].get("content", "")
+    return content if isinstance(content, str) else ""
+
+
+def _router_handoff_reason(intent: str, user_text: str, confidence: float) -> str:
+    if intent == "aftersales":
+        order = _ORDER_HINT_RE.search(user_text)
+        has_request = any(k in user_text for k in _AFTERSALES_HINTS)
+        if order and has_request:
+            return f"客户提供订单号 {order.group(0)} 并发起售后诉求"
+        if order:
+            return f"客户提供订单号 {order.group(0)}"
+        if has_request:
+            return "识别到售后诉求"
+        return f"意图路由判定为售后（置信度 {confidence:.2f}）"
+    if intent == "presales":
+        return f"意图路由判定为售前（置信度 {confidence:.2f}）"
+    if intent == "escalation":
+        return "识别到投诉/升级诉求"
+    return ""
+
+
+def _presales_handoff_reason(user_text: str) -> str:
+    """售前节点兜底：消息里明显带订单号/售后强诉求 → 真 handoff 给售后。"""
+    order = _ORDER_HINT_RE.search(user_text)
+    if order:
+        return f"用户消息包含订单号 {order.group(0)}，需要售后专家核查"
+    for keyword in _AFTERSALES_STRONG:
+        if keyword in user_text:
+            return f"识别到售后诉求关键词「{keyword}」，需要售后专家处理"
+    return ""
+
+
 # ── 节点 ──────────────────────────────────────────────
 
 async def intent_router(state: AgentState) -> dict:
     """意图路由：售前 / 售后 / 投诉升级 / 澄清；同一次调用顺带产出情绪（前端 chip 单一真相源）。"""
+    _step("router", "进入意图路由，识别意图与情绪")
+    user_text = _user_text_of(state)
     intent, confidence, sentiment = await router_mod.classify(state["messages"])
     detail = f"置信度 {confidence:.2f}"
     if sentiment:
         detail += f" · 情绪{sentiment['label']}"
+    guard_note = state.get("guard_note") or ""
+    if guard_note:
+        detail += f" · {guard_note}"
+    chain: list[dict] = [_thought("router", user_text, intent, detail)]
+    handoff: dict | None = None
+    reason = _router_handoff_reason(intent, user_text, confidence)
+    if reason:
+        handoff = {"from": "router", "to": intent, "reason": reason}
+        chain.append(_handoff_thought("router", intent, user_text, reason))
     return {
         "intent": intent,
         "confidence": confidence,
@@ -169,26 +331,49 @@ async def intent_router(state: AgentState) -> dict:
         "draft": "",
         "evidence": [],
         "kb_hits": [],
-        "thought_chain": [_thought("router", state["messages"][-1].get("content", ""), intent, detail)],
+        "handoff": handoff,
+        "reflection_round": 0,
+        "review_feedback": "",
+        "review_pending": False,
+        "citation_rewrite_done": False,
+        "guard_note": "",
+        "final": "",
+        "thought_chain": chain,
     }
 
 
 async def clarify_node(state: AgentState) -> dict:
     """意图不明 → 生成一句追问，不误进专业 Agent。"""
+    _step("clarify", "意图不明确，生成澄清追问")
     msgs = [
         {"role": "system", "content": "客户的问题意图不明确。用一句话友好地追问：客户是想咨询/选购商品，还是查询已有订单或售后问题？直接输出追问，不要前缀。"},
         *state["messages"],
     ]
-    question = await chat_text(msgs, temperature=0.0)
-    final = question or "请问您是想咨询商品，还是查询已有订单呢？"
+    question, chunks = await stream_text(msgs, temperature=0.0)
+    if not question:
+        question = "请问您是想咨询商品，还是查询已有订单呢？"
+        chunks = None
+    final = _emit_final_deltas(question, chunks)
     return {
         "final": final,
-        "thought_chain": [*state.get("thought_chain", []), _thought("clarify", "", final, "意图不明，追问澄清")],
+        "thought_chain": [*state.get("thought_chain", []), _thought("clarify", _user_text_of(state), final, "意图不明，追问澄清")],
     }
 
 
-async def _run_react(messages: list[dict], tools: list[Any], system: str) -> tuple[str, list[dict], list[dict]]:
+async def _run_react(
+    messages: list[dict],
+    tools: list[Any],
+    system: str,
+    *,
+    agent: str,
+    feedback: str = "",
+) -> tuple[str, list[dict], list[dict]]:
     """ReAct 循环：返回 (最终文本, 工具证据, 知识库命中)。kb_search 结果单独收集供 [n] 引用。"""
+    if feedback:
+        system = (
+            f"{system}\n\n【终审反馈 · 第 1 轮反思】上一轮终审发现以下缺陷：{feedback}\n"
+            "请针对反馈重新核查（必要时重新调用工具/知识库），再给出修正后的回答。"
+        )
     msgs = [{"role": "system", "content": system}, *messages]
     evidence: list[dict] = []
     kb_hits: list[dict] = []
@@ -205,11 +390,19 @@ async def _run_react(messages: list[dict], tools: list[Any], system: str) -> tup
                 args = json.loads(fn.get("arguments") or "{}")
             except json.JSONDecodeError:
                 args = {}
+            args_brief = json.dumps(args, ensure_ascii=False)[:120]
+            _step(agent, f"调用工具 {name}（{args_brief}）")
+            status = "ok"
             if name in REGISTRY:
                 # 同步工具（含 retrieve/embedding）放线程池，避免阻塞事件循环
-                result = await asyncio.to_thread(REGISTRY[name].call, args)
+                try:
+                    result = await asyncio.to_thread(REGISTRY[name].call, args)
+                except Exception as exc:  # noqa: BLE001 — 工具异常转为可读错误，不拖垮整轮
+                    logger.exception("工具执行异常: %s", name)
+                    result = json.dumps({"error": f"工具执行异常: {exc}"}, ensure_ascii=False)
+                    status = "error"
                 # 收集知识库命中（供终审 [n] 引用 + 前端 CitationCard）
-                if name == "kb_search":
+                if name == "kb_search" and status == "ok":
                     try:
                         parsed = json.loads(result)
                         for item in parsed.get("items", []):
@@ -222,6 +415,10 @@ async def _run_react(messages: list[dict], tools: list[Any], system: str) -> tup
                         pass
             else:
                 result = json.dumps({"error": f"未知工具: {name}"}, ensure_ascii=False)
+                status = "error"
+            if status == "ok" and _tool_failed(result):
+                status = "error"
+            _step_result(name, _brief_result(result), status)
             # 600 字：终审要看全关键数字（售后状态/库存/运单），200 会截断
             evidence.append({"tool": name, "args": args, "result": result[:600]})
             # token 预算：超限截断并标注，防真实大库撑爆上下文
@@ -234,40 +431,92 @@ async def _run_react(messages: list[dict], tools: list[Any], system: str) -> tup
     return "", evidence, kb_hits
 
 
-async def presales_node(state: AgentState) -> dict:
-    text, evidence, kb_hits = await _run_react(state["messages"], PRESALES_TOOLS, PRESALES_SYSTEM)
-    trace = _tool_trace(evidence)
+def _specialist_result(
+    state: AgentState,
+    agent: str,
+    text: str,
+    new_evidence: list[dict],
+    new_kb: list[dict],
+    *,
+    detail: str,
+    is_reflection: bool,
+) -> dict:
+    """售前/售后共用收口：反思时合并前轮证据/知识库，写思考链与轮次。"""
+    old_evidence = state.get("evidence", []) if is_reflection else []
+    old_kb = state.get("kb_hits", []) if is_reflection else []
+    evidence = [*old_evidence, *new_evidence]
+    kb_hits = _merge_kb_hits(old_kb, new_kb)
+    draft = text or (state.get("draft", "") if is_reflection else "")
+    trace = _tool_trace(evidence if is_reflection else new_evidence)
+    if new_evidence:
+        detail = f"{detail} · 调用 {len(new_evidence)} 次工具：{', '.join(e['tool'] for e in new_evidence)}"
+    chain_entry = _thought(agent, _user_text_of(state), trace, detail)
+    chain_entry["reflection_round"] = state.get("reflection_round", 0)
     return {
-        "draft": text,
+        "draft": draft,
         "evidence": evidence,
         "kb_hits": kb_hits,
-        "thought_chain": [*state.get("thought_chain", []), _thought(
-            "presales",
-            state["messages"][-1].get("content", ""),
-            trace,
-            f"调用 {len(evidence)} 次工具：{', '.join(e['tool'] for e in evidence)}" if evidence else "未调用工具",
-        )],
+        "review_pending": False,
+        "review_feedback": "",
+        "thought_chain": [*state.get("thought_chain", []), chain_entry],
     }
+
+
+async def presales_node(state: AgentState) -> dict:
+    user_text = _user_text_of(state)
+    feedback = state.get("review_feedback") or ""
+    round_no = state.get("reflection_round", 0)
+    if not feedback:
+        reason = _presales_handoff_reason(user_text)
+        if reason:
+            _step("presales", f"识别到售后需求，handoff → aftersales：{reason}")
+            handoff = {"from": "presales", "to": "aftersales", "reason": reason}
+            return {
+                "handoff": handoff,
+                "review_pending": False,
+                "review_feedback": "",
+                "thought_chain": [
+                    *state.get("thought_chain", []),
+                    _handoff_thought("presales", "aftersales", user_text, reason),
+                ],
+            }
+    detail = "进入售前专家" if not feedback else f"终审反思第 {round_no} 轮：带缺陷反馈重跑售前专家"
+    _step("presales", detail)
+    text, new_evidence, new_kb = await _run_react(
+        state["messages"], PRESALES_TOOLS, PRESALES_SYSTEM,
+        agent="presales", feedback=feedback,
+    )
+    return _specialist_result(
+        state, "presales", text, new_evidence, new_kb,
+        detail=detail, is_reflection=bool(feedback),
+    )
 
 
 async def aftersales_node(state: AgentState) -> dict:
-    text, evidence, kb_hits = await _run_react(state["messages"], AFTERSALES_TOOLS, AFTERSALES_SYSTEM)
-    trace = _tool_trace(evidence)
-    return {
-        "draft": text,
-        "evidence": evidence,
-        "kb_hits": kb_hits,
-        "thought_chain": [*state.get("thought_chain", []), _thought(
-            "aftersales",
-            state["messages"][-1].get("content", ""),
-            trace,
-            f"调用 {len(evidence)} 次工具：{', '.join(e['tool'] for e in evidence)}" if evidence else "未调用工具",
-        )],
-    }
+    feedback = state.get("review_feedback") or ""
+    round_no = state.get("reflection_round", 0)
+    handoff = state.get("handoff") or {}
+    detail = "进入售后专家" if not feedback else f"终审反思第 {round_no} 轮：带缺陷反馈重跑售后专家"
+    if handoff.get("to") == "aftersales" and handoff.get("from") != "router":
+        detail += f" · 接手 {handoff.get('from')}→aftersales handoff"
+    _step("aftersales", detail)
+    text, new_evidence, new_kb = await _run_react(
+        state["messages"], AFTERSALES_TOOLS, AFTERSALES_SYSTEM,
+        agent="aftersales", feedback=feedback,
+    )
+    result = _specialist_result(
+        state, "aftersales", text, new_evidence, new_kb,
+        detail=detail, is_reflection=bool(feedback),
+    )
+    if state.get("intent") == "presales":
+        # presales→aftersales 真交接后，本轮最终意图归售后（router 信息保留原始分类）
+        result["intent"] = "aftersales"
+    return result
 
 
 async def escalation_node(state: AgentState) -> dict:
     """投诉 → 生成结构化工单（对齐 RTY798 escalation_agent）。"""
+    _step("escalation", "进入投诉升级专家，生成结构化工单")
     parsed = await chat_json(
         [{"role": "system", "content": ESCALATION_PROMPT}, *state["messages"]],
         temperature=0.2,
@@ -285,7 +534,7 @@ async def escalation_node(state: AgentState) -> dict:
         "escalation_ticket": ticket,
         "thought_chain": [*state.get("thought_chain", []), _thought(
             "escalation",
-            state["messages"][-1].get("content", ""),
+            _user_text_of(state),
             f"已生成工单 {ticket['ticket_id']}",
             f"类别:{ticket['issue_category']} 紧急度:{ticket['urgency']}",
         )],
@@ -293,23 +542,34 @@ async def escalation_node(state: AgentState) -> dict:
 
 
 async def review_node(state: AgentState) -> dict:
-    """终审：过滤无证据内容 + 统一语气；有工单则告知已转人工。
+    """终审：证据一致性硬校验 + 引用强制 + 1 轮反思回退 + LLM token 流式输出。
 
-    幻觉防御（硬保证，不靠 LLM 自觉）：
-    - 无工具证据 + 无知识库命中 → 强制拒答
-    - 有知识库命中但答案无 [n] → 记警告日志
+    硬保证（不靠 LLM 自觉）：
+    - 无工具证据 + 无知识库命中 → 追问放行或强制拒答（不走反思）
+    - 有知识库命中但终稿缺 [n] → 强制补引用重写 1 次；仍缺则反思 1 轮；再缺则降级
+    - 终稿出现证据外的金额/订单号 → 反思 1 轮；仍有则确定性剔除/改写
+    - 输出手机号统一脱敏
     """
+    chain = list(state.get("thought_chain", []))
+    round_no = state.get("reflection_round", 0)
+    user_text = _user_text_of(state)
+    _step("review", "进入终审校验" + (f"（反思第 {round_no} 轮）" if round_no else ""))
+
     ticket = state.get("escalation_ticket")
     if ticket:
         msgs = [
             {"role": "system", "content": "你是客服终审员。客户问题已升级为工单并转交人工客服。用温和、专业的语气告知客户已受理，并给出工单号。直接输出回复，不要前缀。"},
-            {"role": "user", "content": f"工单号:{ticket['ticket_id']} 问题类别:{ticket['issue_category']} 紧急度:{ticket['urgency']} 客户原话:{state['messages'][-1].get('content','')}"},
+            {"role": "user", "content": f"工单号:{ticket['ticket_id']} 问题类别:{ticket['issue_category']} 紧急度:{ticket['urgency']} 客户原话:{user_text}"},
         ]
-        final = await chat_text(msgs, temperature=0.2)
-        final = (final or "您的问题已受理，我们会尽快处理。").strip()
+        final, chunks = await stream_text(msgs, temperature=0.2)
+        if not final:
+            final = "您的问题已受理，我们会尽快处理。"
+            chunks = None
+        final = _emit_final_deltas(final, chunks)
         return {
             "final": final,
-            "thought_chain": [*state.get("thought_chain", []), _thought("review", "", "", "工单已受理 · 已转人工")],
+            "review_pending": False,
+            "thought_chain": [*chain, _thought("review", "", "", "工单已受理 · 已转人工")],
         }
 
     evidence = state.get("evidence", [])
@@ -322,17 +582,22 @@ async def review_node(state: AgentState) -> dict:
         is_clarify = bool(draft) and any(k in draft for k in _ASK_MARKERS)
         if is_clarify:
             # 追问不含事实断言，无需终审过滤，直接采用
+            final = _emit_final_deltas(draft)
             return {
-                "final": draft,
-                "thought_chain": [*state.get("thought_chain", []), _thought("review", "", "", "追问放行（无工具）")],
+                "final": final,
+                "review_pending": False,
+                "thought_chain": [*chain, _thought("review", "", "", "追问放行（无工具）")],
             }
         # 无证据又不是追问 → 它在凭模型知识编造，强制拒答
         final = "抱歉，这个问题我暂时没有查到确切信息，建议您联系人工客服进一步确认。"
+        final = _emit_final_deltas(final)
         return {
             "final": final,
-            "thought_chain": [*state.get("thought_chain", []), _thought("review", "", "", "拒答（无证据）")],
+            "review_pending": False,
+            "thought_chain": [*chain, _thought("review", "", "", "拒答（无证据）")],
         }
 
+    draft = state.get("draft", "")
     evidence_block = "\n".join(
         f"- [{e['tool']}] {e['result']}" for e in evidence
     ) or "（无工具证据）"
@@ -342,23 +607,105 @@ async def review_node(state: AgentState) -> dict:
         for i, h in enumerate(kb_hits, 1):
             lines.append(f"[{i}] {h.get('title','')}（{h.get('category','')}）：{h.get('text','')}")
         kb_block = "\n\n知识库证据（回答时用 [n] 角标引用）：\n" + "\n".join(lines)
-    msgs = [
+
+    review_msgs = [
         {"role": "system", "content": REVIEW_SYSTEM},
-        {"role": "user", "content": f"客服草稿：\n{state.get('draft', '')}\n\n工具证据：\n{evidence_block}{kb_block}"},
+        {"role": "user", "content": f"客服草稿：\n{draft}\n\n工具证据：\n{evidence_block}{kb_block}"},
     ]
-    final = await chat_text(msgs, temperature=0.2)
+    final, chunks = await stream_text(review_msgs, temperature=0.2)
+    if not final:
+        final = draft or "抱歉，我暂时无法回答，请稍后再试。"
+        chunks = None
 
-    # 硬校验②：有知识库命中但答案没有 [n] → 记警告（引用强制的可观测性）
-    if kb_hits and "[" not in final:
-        logger.warning("答案缺少 [n] 引用（有 %d 条知识库命中）: %s", len(kb_hits), final[:80])
+    # 硬校验②：有知识库命中但终稿缺 [n] → 一次强制补引用重写
+    citation_rewrite_done = bool(state.get("citation_rewrite_done"))
+    if kb_hits and not guard.has_citation(final) and not citation_rewrite_done:
+        logger.warning("终审缺 [n] 引用，触发强制补引用重写（kb_hits=%d）", len(kb_hits))
+        rewrite_msgs = [
+            {
+                "role": "system",
+                "content": (
+                    f"{REVIEW_SYSTEM}\n"
+                    "6. 上一版答案缺少 [n] 角标引用。回答中涉及知识库内容必须在相关句末补上 [n]，"
+                    "且只能引用给定知识库编号，不得编造来源。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"客服草稿：\n{draft}\n\n工具证据：\n{evidence_block}{kb_block}\n\n"
+                    f"上一版答案（缺少 [n] 引用）：\n{final}\n\n请重写最终回复，补全 [n] 角标。"
+                ),
+            },
+        ]
+        rewritten, rewrite_chunks = await stream_text(rewrite_msgs, temperature=0.2)
+        citation_rewrite_done = True
+        if rewritten:
+            final, chunks = rewritten, rewrite_chunks
+        else:
+            chunks = None
 
-    final = (final or state.get("draft") or "抱歉，我暂时无法回答，请稍后再试。").strip()
+    citation_missing = bool(kb_hits) and not guard.has_citation(final)
+    issues = guard.detect_unsupported_refs(final, evidence, kb_hits, user_text)
+    intent = state.get("intent", "")
+
+    # 硬校验③：缺陷（缺引用/无据金额单号）且未反思过 → 带缺陷反馈回退 specialist 重跑 1 轮
+    if (citation_missing or issues) and round_no < 1 and intent in ("presales", "aftersales"):
+        feedback_parts: list[str] = []
+        if citation_missing:
+            feedback_parts.append(
+                f"提供了 {len(kb_hits)} 条知识库证据但答案缺少 [n] 引用角标，请重新检索知识库并在相关句末标注 [n]"
+            )
+        if issues:
+            desc = "、".join(
+                ("订单号 " + item["value"]) if item["kind"] == "order" else ("金额 " + item["value"])
+                for item in issues[:5]
+            )
+            feedback_parts.append(
+                f"终稿出现证据中不存在的金额/订单号：{desc}，请基于工具证据重新核对，不得保留无据数字"
+            )
+        feedback = "；".join(feedback_parts)
+        next_round = round_no + 1
+        _step("review", f"终审未通过，触发反思第 {next_round} 轮：{feedback}")
+        logger.warning("终审未通过，触发反思第 %d 轮: %s", next_round, feedback)
+        reflect_entry = _thought("review", "", "", f"反思第 {next_round} 轮回退 specialist：{feedback}")
+        reflect_entry["status"] = "reflection"
+        reflect_entry["reflection_round"] = next_round
+        return {
+            "final": "",
+            "review_pending": True,
+            "reflection_round": next_round,
+            "review_feedback": feedback,
+            "citation_rewrite_done": citation_rewrite_done,
+            "thought_chain": [*chain, reflect_entry],
+        }
+
+    # 反思耗尽/不适用：确定性收口（降级 / 剔除改写）+ 输出 guard
+    degrade_note = ""
+    if citation_missing:
+        logger.warning("终审缺 [n] 引用且无法继续重写（round=%d），降级为核对提示", round_no)
+        final = "基于已有信息，我暂时无法提供带引用来源的确切结论，建议核对订单详情或联系人工客服进一步确认。"
+        chunks = None
+        degrade_note = "缺引用降级"
+    if issues:
+        final, fixed = guard.sanitize_unsupported_refs(final, evidence, kb_hits, user_text)
+        chunks = None
+        if fixed:
+            logger.warning("终审剔除/改写无据金额或订单号 %d 处", len(fixed))
+            degrade_note = f"{degrade_note} 无据数字已改写".strip()
+
+    final = _emit_final_deltas(final, chunks)
     verdict = f"通过 · 证据 {len(evidence)} 条 · 引用 {len(kb_hits)} 条"
-    if kb_hits and "[" not in final:
-        verdict += " · 缺引用"
+    if round_no:
+        verdict += f" · 反思 {round_no} 轮"
+    if degrade_note:
+        verdict += f" · {degrade_note}"
+    entry = _thought("review", "", "", verdict)
+    entry["reflection_round"] = round_no
     return {
         "final": final,
-        "thought_chain": [*state.get("thought_chain", []), _thought("review", "", "", verdict)],
+        "review_pending": False,
+        "thought_chain": [*chain, entry],
     }
 
 
@@ -366,6 +713,21 @@ async def review_node(state: AgentState) -> dict:
 
 def _route(state: AgentState) -> str:
     return state.get("intent", "clarify")
+
+
+def _presales_route(state: AgentState) -> str:
+    handoff = state.get("handoff") or {}
+    if handoff.get("from") == "presales" and handoff.get("to") == "aftersales":
+        return "aftersales"
+    return "review"
+
+
+def _review_route(state: AgentState) -> str:
+    if state.get("review_pending") and state.get("reflection_round", 0) <= 1:
+        intent = state.get("intent", "")
+        if intent in ("presales", "aftersales"):
+            return intent
+    return END
 
 
 # ── 构建 ─────────────────────────────────────────────
@@ -410,11 +772,20 @@ def build_graph():
         "aftersales": "aftersales",
         "escalation": "escalation",
     })
-    builder.add_edge("presales", "review")
+    # 售前 → 售后真 handoff 边（条件边：handoff 状态为 presales→aftersales 时走这条）
+    builder.add_conditional_edges("presales", _presales_route, {
+        "aftersales": "aftersales",
+        "review": "review",
+    })
     builder.add_edge("aftersales", "review")
     builder.add_edge("escalation", "review")
     builder.add_edge("clarify", END)
-    builder.add_edge("review", END)
+    # 终审反思回退（最多 1 轮）：review → specialist → review
+    builder.add_conditional_edges("review", _review_route, {
+        "presales": "presales",
+        "aftersales": "aftersales",
+        END: END,
+    })
     # SqliteSaver 持久化：状态落盘，重启不丢（async 方法经 _AsyncSqliteCheckpointer 适配）
     _CHECKPOINT_DB.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(_CHECKPOINT_DB), check_same_thread=False)
@@ -424,17 +795,62 @@ def build_graph():
 _graph = build_graph()
 
 
-async def run_customer_agent(history: list[dict], user_text: str, thread_id: str = "default") -> dict:
-    """对外入口：跑图，返回 {final, thought_chain, kb_hits, router}。
+# ── 对外入口 ─────────────────────────────────────────
 
-    thread_id 用于 Checkpointer 多轮状态持久化（记忆系统基础）。
-    router 携带意图+情绪，前端 chip 与实际路由同源，杜绝标签打架。
-    """
+def _prepare_input(history: list[Any], user_text: str) -> tuple[list[Any], str, str]:
+    """输入 guard：清洗历史与当前消息；返回 (history, clean_user_text, guard_note)。"""
+    clean_history, _ = guard.sanitize_history(history)
+    res = guard.sanitize_input(user_text)
+    if res["injection"]:
+        note = "已剥离疑似提示词注入指令"
+        if res["blocked"]:
+            return clean_history, "", note
+        return clean_history, res["cleaned"], note
+    return clean_history, user_text, ""
+
+
+def _blocked_result(user_text: str) -> dict:
+    chain = [
+        _thought("router", user_text, "", "输入安全 guard 拦截 · 疑似提示词注入"),
+        _thought("review", "", "", "拒答（输入注入）"),
+    ]
+    return {
+        "final": guard.BLOCKED_REPLY,
+        "thought_chain": chain,
+        "kb_hits": [],
+        "router": {"intent": "clarify", "confidence": 0.0, "sentiment": None},
+    }
+
+
+async def _invoke_graph(
+    history: list[Any],
+    user_text: str,
+    thread_id: str,
+    guard_note: str = "",
+) -> dict:
+    """跑图并返回统一结果；history 为空时从 Checkpointer 取同 thread 历史（跨轮上下文）。"""
     config = {"configurable": {"thread_id": thread_id}}
-    result = await _graph.ainvoke(
-        {"messages": [*history, {"role": "user", "content": user_text}]},
-        config=config,
+    prior: list[dict] = []
+    if not history:
+        try:
+            # langgraph 0.2.8 的 aget_state 在无 checkpoint 时会解引用 None；
+            # 先确认存在已保存检查点，再读取上一轮 messages。
+            saved = await _graph.checkpointer.aget_tuple(config) if _graph.checkpointer else None
+            if saved is not None:
+                snapshot = await _graph.aget_state(config)
+                values = snapshot.values if snapshot else {}
+                prior = list((values or {}).get("messages") or [])
+        except Exception:  # noqa: BLE001 — Checkpoint 读取失败降级为无历史，不阻断对话
+            logger.exception("读取 Checkpointer 历史失败，按无历史继续")
+    messages = (
+        [*history, {"role": "user", "content": user_text}]
+        if history
+        else [*prior, {"role": "user", "content": user_text}]
     )
+    initial: dict[str, Any] = {"messages": messages}
+    if guard_note:
+        initial["guard_note"] = guard_note
+    result = await _graph.ainvoke(initial, config=config)
     return {
         "final": result.get("final", ""),
         "thought_chain": result.get("thought_chain", []),
@@ -444,4 +860,94 @@ async def run_customer_agent(history: list[dict], user_text: str, thread_id: str
             "confidence": result.get("confidence", 0.0),
             "sentiment": result.get("router_sentiment"),
         },
+        "reflection_round": result.get("reflection_round", 0),
     }
+
+
+def _done_event(result: dict) -> dict:
+    thought_chain = result.get("thought_chain", [])
+    return {
+        "type": "done",
+        "citations": [],
+        "thought_chain": thought_chain,
+        "thoughtChain": thought_chain,
+        "kb_hits": result.get("kb_hits", []),
+        "router": result.get("router", {}),
+        "final": result.get("final", ""),
+    }
+
+
+async def run_customer_agent(history: list[dict], user_text: str, thread_id: str = "default") -> dict:
+    """对外入口（非流式）：跑图，返回 {final, thought_chain, kb_hits, router}。
+
+    thread_id 用于 Checkpointer 多轮状态持久化（记忆系统基础）。
+    router 携带意图+情绪，前端 chip 与实际路由同源，杜绝标签打架。
+    """
+    clean_history, clean_text, note = _prepare_input(history, user_text)
+    if not clean_text:
+        return _blocked_result(user_text)
+    return await _invoke_graph(clean_history, clean_text, thread_id, note)
+
+
+async def run_customer_agent_stream(
+    history: list[dict],
+    user_text: str,
+    thread_id: str = "default",
+) -> AsyncIterator[dict]:
+    """流式入口：实时 yield step/step_result/delta/done 事件（供 main.py SSE 透传）。
+
+    图节点内 _emit 写入 asyncio.Queue，本生成器同时消费队列与等待图任务完成，
+    因此工具/节点进度在响应过程中即可到达前端。
+    """
+    clean_history, clean_text, note = _prepare_input(history, user_text)
+    if not clean_text:
+        result = _blocked_result(user_text)
+        yield {
+            "type": "step",
+            "agent": "router",
+            "detail": "输入安全 guard 拦截：疑似提示词注入",
+            "tool": "router",
+            "args": {"detail": "输入安全 guard 拦截"},
+        }
+        yield {
+            "type": "step",
+            "agent": "review",
+            "detail": "拒答（输入注入）",
+            "tool": "review",
+            "args": {"detail": "拒答（输入注入）"},
+        }
+        final = guard.mask_phone(result["final"])
+        result["final"] = final
+        yield _delta_event(final)
+        yield _done_event(result)
+        return
+
+    queue: asyncio.Queue[dict | None] = asyncio.Queue()
+
+    def _put(event: dict) -> None:
+        queue.put_nowait(event)
+
+    async def _runner() -> dict:
+        try:
+            return await _invoke_graph(clean_history, clean_text, thread_id, note)
+        finally:
+            queue.put_nowait(None)
+
+    token = _EMITTER.set(_put)
+    task = asyncio.create_task(_runner())
+    try:
+        while True:
+            event = await queue.get()
+            if event is None:
+                break
+            yield event
+        result = await task
+    finally:
+        _EMITTER.reset(token)
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+    yield _done_event(result)

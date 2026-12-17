@@ -94,6 +94,94 @@ async def chat(
             raise upstream_error(502) from exc
 
 
+async def stream_text(
+    messages: list[dict],
+    *,
+    temperature: float = 0.0,
+) -> tuple[str, list[str]]:
+    """DeepSeek 流式文本生成（stream=True），返回 (完整文本, token 片段列表)。
+
+    与 chat 共享 4 次重试语义：429/5xx/网络错误退避重试，耗尽后抛 upstream_error。
+    保留 token 边界供上游按 LLM 原生增量下发 delta，而不是事后切字符块。
+    """
+    if not DEEPSEEK_API_KEY:
+        raise config_error()
+
+    payload: dict[str, Any] = {
+        "model": DEEPSEEK_MODEL,
+        "messages": messages,
+        "temperature": temperature,
+        "stream": True,
+    }
+    async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=10.0)) as client:
+        for attempt in range(4):
+            try:
+                async with client.stream(
+                    "POST",
+                    f"{DEEPSEEK_BASE_URL}/chat/completions",
+                    json=payload,
+                    headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
+                ) as resp:
+                    if resp.status_code != 200:
+                        body = await resp.aread()
+                        if resp.status_code in _RETRYABLE and attempt < 3:
+                            logger.warning(
+                                "LLM 流式非 200(attempt %s): status=%s body=%s",
+                                attempt, resp.status_code, body[:300],
+                            )
+                        else:
+                            logger.warning(
+                                "LLM 流式非 200: status=%s body=%s",
+                                resp.status_code, body[:300],
+                            )
+                            raise upstream_error(resp.status_code)
+                    else:
+                        chunks: list[str] = []
+                        async for line in resp.aiter_lines():
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if not data or data == "[DONE]":
+                                if data == "[DONE]":
+                                    break
+                                continue
+                            try:
+                                obj = json.loads(data)
+                            except json.JSONDecodeError:
+                                continue
+                            choices = obj.get("choices") or []
+                            if not choices:
+                                continue
+                            delta = choices[0].get("delta") or {}
+                            piece = delta.get("content")
+                            if isinstance(piece, str) and piece:
+                                chunks.append(piece)
+                        raw = "".join(chunks)
+                        text = raw.strip()
+                        if text != raw:
+                            # 按字符偏移裁剪首尾空白，保留 token 分段
+                            start = raw.find(text) if text else 0
+                            end = start + len(text)
+                            pos = 0
+                            trimmed: list[str] = []
+                            for chunk in chunks:
+                                nxt = pos + len(chunk)
+                                lo = max(start, pos)
+                                hi = min(end, nxt)
+                                if lo < hi:
+                                    trimmed.append(chunk[lo - pos : hi - pos])
+                                pos = nxt
+                            chunks = trimmed if text else []
+                        return text, chunks
+            except httpx.HTTPError as exc:
+                logger.warning("LLM 流式连接失败(attempt %s): %s", attempt, exc)
+            if attempt < 3:
+                await asyncio.sleep(1.0 * (attempt + 1))
+
+        logger.warning("LLM 流式重试耗尽")
+        raise upstream_error(502)
+
+
 async def chat_text(
     messages: list[dict],
     *,

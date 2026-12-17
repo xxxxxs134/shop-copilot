@@ -16,6 +16,7 @@ import asyncio
 import json
 import logging
 import os
+import uuid
 from pathlib import Path
 
 import httpx
@@ -26,7 +27,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from .rag.retrieve import retrieve
-from .agent.graph import run_customer_agent
+from .agent.graph import run_customer_agent_stream
 from . import store
 from .api_intent import router as intent_router
 from .api_kb import router as kb_router
@@ -291,14 +292,14 @@ async def chat_completions(request: Request):
 @app.post("/v1/agent/chat")
 async def agent_chat(request: Request):
     """
-    Agent 模式 SSE 端点（P1）。
+    Agent 模式 SSE 端点（P1 + 真流式）。
 
-    事件协议（SSE data 字段的 JSON）：
-      {"type":"step","tool":"...","args":{...}}            — 工具开始
-      {"type":"step_result","tool":"...","summary":"..."}  — 工具结果摘要
-      {"type":"delta","text":"..."}                        — 流式文本片段
-      {"type":"done","citations":[...]}                    — 结束
-      {"type":"error","message":"..."}                     — 错误
+    事件协议（SSE data 字段的 JSON，前后端契约）：
+      {"type":"step","agent":"router|clarify|presales|aftersales|escalation|review","detail":"..."}
+      {"type":"step_result","tool":"...","summary":"...","status":"ok|error"}
+      {"type":"delta","content":"..."}                       — LLM token 级增量
+      {"type":"done","citations":[...],"thoughtChain":[...],"thought_chain":[...],"kb_hits":[...],"router":{...}}
+      {"type":"error","message":"...","code":"...","retryable":bool}  — RFC 9457 同构错误
     """
     if not DEEPSEEK_API_KEY:
         raise config_error()
@@ -315,18 +316,17 @@ async def agent_chat(request: Request):
         raise input_error("message 不能为空")
 
     history = body.get("history") or []
-    # Checkpointer 多轮记忆：同 thread_id 跨轮共享图状态（退款 HITL 基础）
-    thread_id = body.get("thread_id") or "default"
+    # Checkpointer 多轮记忆：优先 thread_id，其次 session_id；都缺省生成独立 uuid（向后兼容）
+    raw_thread_id = body.get("thread_id") or body.get("session_id")
+    if isinstance(raw_thread_id, str) and raw_thread_id.strip():
+        thread_id = raw_thread_id.strip()
+    else:
+        thread_id = f"thread-{uuid.uuid4().hex}"
 
     async def event_stream():
         try:
-            out = await run_customer_agent(history, user_text, thread_id)
-            final = out["final"]
-            # 简易流式：按字符块发 delta（前端 agentRun 兼容）；思考链/知识库/路由随 done 下发
-            chunk_size = 8
-            for i in range(0, len(final), chunk_size):
-                yield f"data: {json.dumps({'type': 'delta', 'text': final[i : i + chunk_size]}, ensure_ascii=False)}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'citations': [], 'thought_chain': out['thought_chain'], 'kb_hits': out['kb_hits'], 'router': out['router']}, ensure_ascii=False)}\n\n"
+            async for event in run_customer_agent_stream(history, user_text, thread_id):
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         except ProblemException as exc:
             err = {
                 "type": "error",

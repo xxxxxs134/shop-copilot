@@ -43,6 +43,8 @@ export interface SessionFull extends SessionMeta {
 
 /** Agent 模式单条消息（与 ChatWindow 内部状态一致） */
 export interface AgentMessage {
+  /** 前端稳定消息 id（列表 key / 流式定位用）；老会话无此字段 → key 退化 index+role */
+  id?: string;
   role: 'user' | 'assistant';
   content: string;
   steps?: AgentStep[];

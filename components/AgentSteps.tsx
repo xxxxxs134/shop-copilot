@@ -18,8 +18,8 @@ export interface AgentStep {
   durationMs?: number;
 }
 
-/** 工具中文名映射 */
-const TOOL_LABELS: Record<string, string> = {
+/** 工具中文名映射（ThoughtChain 流式工具行复用） */
+export const TOOL_LABELS: Record<string, string> = {
   kb_search: '知识库检索',
   data_query: '数据查询',
   copywriting: '文案生成',
@@ -32,7 +32,7 @@ const TOOL_LABELS: Record<string, string> = {
   return_exchange: '退换货',
 };
 
-const TOOL_ICONS: Record<string, string> = {
+export const TOOL_ICONS: Record<string, string> = {
   kb_search: '📚',
   data_query: '📊',
   copywriting: '✍️',

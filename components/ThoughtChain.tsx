@@ -1,8 +1,9 @@
 'use client';
 
-import { Fragment, useState } from 'react';
+import { Fragment, memo, useState } from 'react';
 import type { ThoughtStep } from '@/lib/agentClient';
 import { cn } from '@/lib/cn';
+import { TOOL_ICONS, TOOL_LABELS } from './AgentSteps';
 
 /** 专家花名册：一次请求只会命中其中一个，面板里全部列出、命中的高亮 */
 const EXPERTS = [
@@ -28,36 +29,67 @@ const AGENT_META: Record<string, { icon: string; label: string }> = {
  * 多 Agent 处理过程面板。
  * 顶部列出 4 个专家并高亮本轮命中者；Router 与专家之间显示 handoff；
  * 专家步骤展示工具调用轨迹；Review 只给裁决，不重复整段回复。
+ *
+ * 渐进式：streaming=true 时自动展开、不可折叠，并用 step / step_result 实时追加
+ * 节点行与工具结果行（agent='tool'，带 tool/summary/status）；结束后可折叠。
+ * 历史消息（streaming=false）默认折叠，流式期间展开过的保持展开。
  */
-export function ThoughtChain({ steps }: { steps: ThoughtStep[] }) {
-  const [open, setOpen] = useState(false);
+export const ThoughtChain = memo(function ThoughtChain({
+  steps,
+  streaming = false,
+}: {
+  steps: ThoughtStep[];
+  streaming?: boolean;
+}) {
+  const [open, setOpen] = useState(streaming);
   if (steps.length === 0) return null;
 
+  const expanded = streaming || open;
   const specialist = steps.find((s) => EXPERT_KEYS.includes(s.agent));
   const specialistIndex = specialist ? steps.indexOf(specialist) : -1;
   const review = steps.find((s) => s.agent === 'review');
   const refused = Boolean(review?.detail?.includes('拒答'));
 
   return (
-    <div className="w-full max-w-[80%] rounded-lg border border-line bg-surface-muted/50 text-xs">
+    <div
+      className="w-full max-w-[80%] rounded-lg border border-line bg-surface-muted/50 text-xs"
+      aria-busy={streaming}
+    >
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-1.5 px-3 py-2 text-ink-muted transition hover:text-ink"
-        aria-expanded={open}
+        onClick={() => {
+          // 流式中自动展开且锁定；结束后恢复可折叠
+          if (!streaming) setOpen((v) => !v);
+        }}
+        className={cn(
+          'flex w-full items-center gap-1.5 px-3 py-2 text-ink-muted transition',
+          !streaming && 'hover:text-ink',
+        )}
+        aria-expanded={expanded}
       >
         <span className="shrink-0" aria-hidden="true">🧠</span>
         <span className="font-medium">多 Agent 处理过程</span>
         <span className="text-ink-subtle">· {steps.length} 步</span>
+        {streaming && (
+          <span className="inline-flex items-center gap-1 text-brand-600">
+            <span
+              className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-brand-500"
+              aria-hidden="true"
+            />
+            处理中…
+          </span>
+        )}
         {specialist && (
           <span className="rounded-full bg-brand-50 px-1.5 py-0.5 text-[10px] font-medium text-brand-600">
             {AGENT_META[specialist.agent]?.label ?? specialist.agent} 接手
           </span>
         )}
-        <span className="ml-auto text-ink-subtle" aria-hidden="true">{open ? '▾' : '▸'}</span>
+        <span className="ml-auto text-ink-subtle" aria-hidden="true">
+          {expanded ? '▾' : '▸'}
+        </span>
       </button>
 
-      {open && (
+      {expanded && (
         <div className="border-t border-line">
           {/* 专家花名册：4 个角色都在，命中者高亮 */}
           <div className="flex flex-wrap items-center gap-1.5 px-3 py-2">
@@ -84,14 +116,20 @@ export function ThoughtChain({ steps }: { steps: ThoughtStep[] }) {
 
           <ol className="border-t border-line/60">
             {steps.map((step, index) => {
-              const meta = AGENT_META[step.agent] ?? { icon: '🤖', label: step.agent };
-              const isRouter = step.agent === 'router';
-              const isReview = step.agent === 'review';
+              const tool = step.tool;
+              const meta = tool
+                ? { icon: TOOL_ICONS[tool] ?? '🔧', label: TOOL_LABELS[tool] ?? tool }
+                : AGENT_META[step.agent] ?? { icon: '🤖', label: step.agent };
+              const isRouter = !tool && step.agent === 'router';
+              const isReview = !tool && step.agent === 'review';
+              const toolStatus = tool ? step.status ?? 'ok' : null;
               const showHandoff =
-                specialistIndex >= 0 && index === specialistIndex && steps.some((s) => s.agent === 'router');
+                specialistIndex >= 0 &&
+                index === specialistIndex &&
+                steps.some((s) => s.agent === 'router');
 
               return (
-                <Fragment key={`${step.agent}-${index}`}>
+                <Fragment key={`${step.agent}-${step.tool ?? ''}-${index}`}>
                   {showHandoff && (
                     <li className="border-b border-line/60 bg-surface px-3 py-1 pl-9 text-[10px] text-ink-subtle">
                       ↳ Router → {AGENT_META[step.agent]?.label ?? step.agent}（handoff）
@@ -110,14 +148,45 @@ export function ThoughtChain({ steps }: { steps: ThoughtStep[] }) {
                         {step.detail && (
                           <span
                             className={cn(
-                              isReview
-                                ? refused
+                              'min-w-0 break-words',
+                              tool
+                                ? toolStatus === 'error'
                                   ? 'text-danger'
-                                  : 'text-success'
-                                : 'text-ink-subtle',
+                                  : 'text-ink-muted'
+                                : isReview
+                                  ? refused
+                                    ? 'text-danger'
+                                    : 'text-success'
+                                  : 'text-ink-subtle',
                             )}
                           >
                             · {step.detail}
+                          </span>
+                        )}
+                        {tool && (
+                          <span
+                            className={cn(
+                              'ml-auto shrink-0',
+                              toolStatus === 'error'
+                                ? 'text-danger'
+                                : toolStatus === 'running'
+                                  ? 'text-ink-subtle'
+                                  : 'text-success',
+                            )}
+                          >
+                            {toolStatus === 'running' ? (
+                              <span className="inline-flex items-center gap-1">
+                                <span
+                                  className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-ink-subtle"
+                                  aria-hidden="true"
+                                />
+                                运行中
+                              </span>
+                            ) : toolStatus === 'error' ? (
+                              '✗ 失败'
+                            ) : (
+                              '✓'
+                            )}
                           </span>
                         )}
                       </div>
@@ -128,7 +197,7 @@ export function ThoughtChain({ steps }: { steps: ThoughtStep[] }) {
                         </p>
                       )}
 
-                      {!isRouter && !isReview && step.output && (
+                      {!isRouter && !isReview && !tool && step.output && (
                         <p className="mt-1 whitespace-pre-wrap break-all rounded-control bg-surface px-2 py-1 font-mono text-[10px] leading-relaxed text-ink-muted">
                           {step.output}
                         </p>
@@ -143,4 +212,4 @@ export function ThoughtChain({ steps }: { steps: ThoughtStep[] }) {
       )}
     </div>
   );
-}
+});

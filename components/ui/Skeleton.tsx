@@ -1,7 +1,12 @@
 import { cn } from '@/lib/cn';
 
 export function Skeleton({ className }: { className?: string }) {
-  return <div className={cn('animate-pulse rounded-md bg-surface-subtle', className)} />;
+  return (
+    <div
+      aria-hidden="true"
+      className={cn('animate-pulse motion-reduce:animate-none rounded-md bg-surface-subtle', className)}
+    />
+  );
 }
 
 export function SkeletonCard({ rows = 3 }: { rows?: number }) {

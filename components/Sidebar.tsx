@@ -126,7 +126,7 @@ export function Sidebar({
           </p>
         </div>
 
-        <nav className="flex-1 space-y-1 overflow-y-auto px-2 pb-3">
+        <nav aria-label="会话列表" className="flex-1 space-y-1 overflow-y-auto px-2 pb-3">
           {sessions.length === 0 &&
             (onQuickStart ? (
               <div className="px-1 py-2">
@@ -236,7 +236,7 @@ export function Sidebar({
                 )}
 
                 {!editing && !confirming && (
-                  <span className="absolute right-1.5 top-2 hidden gap-0.5 group-hover:flex">
+                  <span className="absolute right-1.5 top-2 hidden gap-0.5 group-hover:flex group-focus-within:flex">
                     <button
                       type="button"
                       onClick={() => {
@@ -244,6 +244,7 @@ export function Sidebar({
                         setDraftTitle(s.title);
                       }}
                       title="重命名"
+                      aria-label={`重命名会话：${s.title}`}
                       className="rounded p-1 text-ink-subtle transition hover:bg-surface hover:text-brand-600"
                     >
                       ✎
@@ -252,6 +253,7 @@ export function Sidebar({
                       type="button"
                       onClick={() => setConfirmDeleteId(s.id)}
                       title="删除"
+                      aria-label={`删除会话：${s.title}`}
                       className="rounded p-1 text-ink-subtle transition hover:bg-surface hover:text-danger"
                     >
                       🗑

@@ -94,6 +94,7 @@ const MarkdownAnchor: NonNullable<Components['a']> = ({ href, children }) => {
           onClick={() => onCite?.(n)}
           className="mx-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-brand-100 px-1 align-super text-xs font-semibold text-brand-700 transition hover:bg-brand-600 hover:text-white"
           title={`查看来源 [${n}]`}
+          aria-label={`查看来源 [${n}]`}
         >
           {n}
         </button>

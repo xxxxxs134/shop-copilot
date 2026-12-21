@@ -94,7 +94,7 @@ export function DemoGuide({
         <p className="text-[11px] font-semibold tracking-[0.18em] text-brand-600">
           电商智能客服
         </p>
-        <h1 className="text-2xl font-semibold text-ink">不只是聊天，是能把事办完</h1>
+        <h2 className="text-2xl font-semibold text-ink">不只是聊天，是能把事办完</h2>
         <p className="mx-auto max-w-xl text-sm leading-relaxed text-ink-muted">
           售前选品推荐、售后查单与受阻诊断、投诉建单，全在一个对话框里完成。每条回答都有据可查。
         </p>

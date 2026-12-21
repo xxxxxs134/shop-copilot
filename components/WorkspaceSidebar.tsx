@@ -26,7 +26,7 @@ export function WorkspaceSidebar() {
         <p className="mt-0.5 text-xs text-ink-subtle">电商智能客服</p>
       </div>
 
-      <nav className="space-y-1 px-2 py-3">
+      <nav aria-label="主导航" className="space-y-1 px-2 py-3">
         {NAV_ITEMS.map((item) => {
           const active = pathname === item.href;
           return (

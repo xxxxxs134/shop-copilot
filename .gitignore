@@ -23,6 +23,9 @@ data/index/
 # 本地数据库（会话 store / 店铺种子数据，可用 python -m backend.app.agent.seed_store 重建）
 data/app.db
 data/store.db
+data/proactive.db
+data/proactive.db-shm
+data/proactive.db-wal
 
 # 文档导出中间产物（由 md 生成，PDF 才是交付物）
 docs/*.print.html

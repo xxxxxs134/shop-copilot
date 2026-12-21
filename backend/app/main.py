@@ -34,6 +34,9 @@ from .api_kb import router as kb_router
 from .api_workspace import router as workspace_router
 from .api_data import router as data_router
 from .api_escalation import router as escalation_router
+from .api.routes_save_sale import router as save_sale_router
+from .api.routes_proactive import proactive_router
+from .api.routes_metrics import metrics_router
 from .errors import (
     ProblemException,
     config_error,
@@ -102,6 +105,9 @@ app.include_router(kb_router)
 app.include_router(workspace_router)
 app.include_router(data_router)
 app.include_router(escalation_router)
+app.include_router(save_sale_router)
+app.include_router(proactive_router)
+app.include_router(metrics_router)
 
 # 统一错误协议（RFC 9457 problem+json），见 docs/plan-error-handling.md
 register_error_handlers(app)

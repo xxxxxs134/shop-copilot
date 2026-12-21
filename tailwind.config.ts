@@ -16,13 +16,14 @@ const config: Config = {
           700: '#1d4ed8',
           800: '#1e40af',
         },
-        ink: { DEFAULT: '#0f172a', muted: '#475569', subtle: '#94a3b8' },
+        // 对比度校准（WCAG AA ≥ 4.5:1，含 surface-muted 背景上的 muted/subtle 文案）
+        ink: { DEFAULT: '#0f172a', muted: '#475569', subtle: '#5f6b7c' },
         surface: { DEFAULT: '#ffffff', muted: '#f8fafc', subtle: '#f1f5f9' },
         line: { DEFAULT: '#e2e8f0', strong: '#cbd5e1' },
-        success: '#059669',
-        warning: '#d97706',
+        success: '#047857',
+        warning: '#b45309',
         danger: '#dc2626',
-        info: '#0284c7',
+        info: '#0369a1',
       },
       borderRadius: {
         card: '0.75rem',

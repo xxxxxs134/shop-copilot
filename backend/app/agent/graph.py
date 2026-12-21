@@ -38,10 +38,11 @@ from typing import Any, AsyncIterator, Callable, TypedDict
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 
+from . import escalation as escalation_mod
 from . import guard
 from . import router as router_mod
 from .llm import chat, chat_json, stream_text
-from .tools import REGISTRY
+from .tools import REGISTRY, save_sale as save_sale_mod
 
 logger = logging.getLogger("shop-copilot.agent.graph")
 
@@ -66,6 +67,14 @@ _AFTERSALES_STRONG = (
 )
 _AFTERSALES_HINTS = _AFTERSALES_STRONG + ("订单", "物流", "快递", "退款被拒")
 
+# 挽单引擎确定性触发：明确退款/退货动作 + 订单号时先生成方案卡（政策/被拒诊断等问句不触发）
+_SAVE_SALE_TRIGGER_RE = re.compile(r"(我要|我想|想|帮我|申请|办理|直接).{0,4}(退款|退货|退钱|退全款|退换货)")
+_SAVE_SALE_NOT_OFFER_RE = re.compile(r"(被拒|为什么|为何|政策|规则|多久|几天|到账|怎么退|如何退|流程|能不能退|可以退吗|怎么申请)")
+# 本轮 save_sale 工具结果跟踪（ContextVar 隔离并发请求；每轮 _invoke_graph 初始化）
+_SAVE_SALE_TRACKER: ContextVar[list[dict] | None] = ContextVar(
+    "shop_copilot_save_sale_tracker", default=None
+)
+
 
 # ── 状态 ──────────────────────────────────────────────
 
@@ -87,6 +96,9 @@ class AgentState(TypedDict):
     review_pending: bool   # 终审要求回退 specialist
     citation_rewrite_done: bool  # 本轮是否已做强制补引用重写
     guard_note: str        # 输入 guard 留痕
+    clarify_count: int     # 连续低置信/澄清轮次（跨轮持久，第 3 次规则⑤升级）
+    save_sale: dict | None  # 本轮挽单方案卡（done 事件透传）
+    save_sale_confirmed: bool  # 确定性挽单接受短路标记（router → END）
 
 
 # ── 事件发射（SSE）─────────────────────────────────────
@@ -231,7 +243,7 @@ PRESALES_TOOLS = _tools("product_lookup", "kb_search")
 # 平台订单页已支持客户自助申请退款，客服 Agent 不替客户越权动钱。
 AFTERSALES_TOOLS = _tools(
     "order_lookup", "refund_flow", "modify_address",
-    "intercept_logistics", "return_exchange", "kb_search",
+    "intercept_logistics", "return_exchange", "kb_search", "save_sale",
 )
 
 PRESALES_SYSTEM = """你是电商店铺的售前客服，接待的是准备下单的客户。
@@ -246,6 +258,7 @@ AFTERSALES_SYSTEM = """你是电商店铺的售后客服，接待的是已下单
 - 先用工具查订单/售后单/知识库，再回答，涉及具体数字要准确
 - 客户没给订单号时直接追问（此时无需调用工具），拿到订单号后再查
 - 客户情绪激动时先安抚一句，再给解决方案
+- 客户提出退款/退货时：先查订单确认单号与状态，再调用 save_sale(action="create", order_id=...) 生成 2-4 个挽单方案（换尺码/换款/延期/优惠券补偿）并请客户选择，不要直接引导退款；客户明确拒绝挽单（方案已 rejected）后才继续原退款/自助申请或受阻诊断流程
 - 退款/退货不在对话内直接执行：正常退款引导客户去订单页自助申请；客户说退款被拒、超时、金额争议或商家不处理时，先查订单与售后单状态，再查售后政策，说明可能原因、证据清单和申诉/升级路径
 - 不要承诺“我帮你退款”或“已退款”，只能陈述申请状态、规则依据和下一步动作
 - 涉及改址/拦截/退换等仍按两段式说明：需要客户确认后才执行
@@ -303,60 +316,202 @@ def _presales_handoff_reason(user_text: str) -> str:
     return ""
 
 
+def _history_for_rules(state: AgentState) -> list[dict]:
+    """规则引擎用的历史（不含本轮最新 user 消息）。"""
+    msgs = state.get("messages") or []
+    return msgs[:-1] if msgs else []
+
+
+def _clarify_question(user_text: str) -> str:
+    """确定性澄清追问：缺订单号问单号（按诉求细化），缺意图问三选一。"""
+    text = user_text or ""
+    order = _ORDER_HINT_RE.search(text)
+    if order:
+        return (
+            f"关于订单 {order.group(0)}，请问您是想查订单/物流、申请退款，还是修改收货地址？"
+            "可以再具体说一下，我来帮您处理。"
+        )
+    if re.search(r"(退款|退货|退钱|退全款|仅退款)", text):
+        return "请问您是想为哪一笔订单申请退款呢？麻烦提供一下订单号（如 SO 开头），我帮您查询退款资格和进度。"
+    if re.search(r"(物流|快递|到哪|发货|运单|签收)", text):
+        return "请问您想查询哪一笔订单的物流呢？麻烦提供一下订单号（如 SO 开头），我帮您查最新物流进度。"
+    if re.search(r"(地址|收货|改址|修改收货|搬家)", text):
+        return "请问您要修改哪一笔订单的收货地址呢？麻烦提供一下订单号，我先帮您确认是否还能修改。"
+    if re.search(r"(换货|换尺码|换款|退换)", text):
+        return "请问您想为哪一笔订单办理退换货呢？麻烦提供一下订单号，我帮您核对售后状态和换货选项。"
+    if re.search(r"(订单|查单|单号)", text):
+        return "请问您要查询哪一笔订单呢？麻烦提供一下订单号（如 SO 开头），我帮您查订单状态和物流。"
+    return "请问您是想查订单、退款，还是修改收货地址？可以再具体说一下，或直接提供订单号，我帮您处理。"
+
+
+def _save_sale_trigger(user_text: str) -> tuple[bool, str | None]:
+    text = user_text or ""
+    if not _SAVE_SALE_TRIGGER_RE.search(text) or _SAVE_SALE_NOT_OFFER_RE.search(text):
+        return False, None
+    m = _ORDER_HINT_RE.search(text)
+    return True, (m.group(0) if m else None)
+
+
+def _save_sale_note(pre: dict) -> str:
+    offers = [o for o in (pre.get("offers") or []) if o.get("status") == "pending"]
+    lines = [
+        f"- {o.get('title', '')}（offer_id={o.get('offer_id', '')}）：{o.get('reason', '')}"
+        for o in offers
+    ]
+    return (
+        f"\n\n【Save-the-Sale 挽单引擎已在系统侧生成方案】订单 {pre.get('order_id', '')} 的待选方案：\n"
+        + "\n".join(lines)
+        + "\n请在回复中先安抚并说明可以换尺码/换款/延期/优惠券补偿，引导客户直接点击下方方案卡或回复「换XL / 选这个」；"
+        "不要直接执行退款，也不要声称已退款。"
+    )
+
+
 # ── 节点 ──────────────────────────────────────────────
 
 async def intent_router(state: AgentState) -> dict:
-    """意图路由：售前 / 售后 / 投诉升级 / 澄清；同一次调用顺带产出情绪（前端 chip 单一真相源）。"""
+    """意图路由：挽单回复短路 + 低置信澄清 + 规则升级；同一次调用产出情绪（前端 chip 单一真相源）。"""
     _step("router", "进入意图路由，识别意图与情绪")
     user_text = _user_text_of(state)
-    intent, confidence, sentiment = await router_mod.classify(state["messages"])
-    detail = f"置信度 {confidence:.2f}"
-    if sentiment:
-        detail += f" · 情绪{sentiment['label']}"
-    guard_note = state.get("guard_note") or ""
-    if guard_note:
-        detail += f" · {guard_note}"
-    chain: list[dict] = [_thought("router", user_text, intent, detail)]
-    handoff: dict | None = None
-    reason = _router_handoff_reason(intent, user_text, confidence)
-    if reason:
-        handoff = {"from": "router", "to": intent, "reason": reason}
-        chain.append(_handoff_thought("router", intent, user_text, reason))
-    return {
-        "intent": intent,
-        "confidence": confidence,
-        "router_sentiment": sentiment,
-        # 每轮重置轮次内状态：否则 Checkpointer 会把上一轮工单/证据带进本轮终审
+    sid = save_sale_mod.CURRENT_SESSION_ID.get()
+    base_reset: dict[str, Any] = {
+        # 每轮重置轮次内状态：否则 Checkpointer 会把上一轮工单/证据/挽单卡带进本轮
         "escalation_ticket": None,
         "draft": "",
         "evidence": [],
         "kb_hits": [],
-        "handoff": handoff,
+        "handoff": None,
         "reflection_round": 0,
         "review_feedback": "",
         "review_pending": False,
         "citation_rewrite_done": False,
         "guard_note": "",
         "final": "",
+        "save_sale": None,
+        "save_sale_confirmed": False,
+    }
+
+    # ① LLM 前确定性挽单回复识别：接受 → 短路确认（不跑 LLM）；拒绝 → 置 rejected 后转售后继续退款
+    decision = save_sale_mod.detect_reply(user_text, session_id=sid)
+    if decision and decision.get("action") == "accept":
+        res = await asyncio.to_thread(
+            save_sale_mod.accept_offer,
+            offer_id=decision["offer"]["offer_id"],
+            session_id=sid,
+        )
+        if res.get("ok"):
+            message = res.get("message") or save_sale_mod.accept_message(res.get("offer") or {})
+            final = _emit_final_deltas(message)
+            _step("router", "识别到挽单方案接受回复，Save-the-Sale 短路确认（不执行退款）")
+            _step("aftersales", "Save-the-Sale 挽单确认：已为您登记换货")
+            card = await asyncio.to_thread(
+                save_sale_mod.latest_card, session_id=sid, order_id=res.get("order_id"),
+            )
+            chain = [
+                _thought("router", user_text, "aftersales", "Save-the-Sale 接受回复 · 确定性短路确认"),
+                _thought(
+                    "aftersales", user_text, "已登记换货",
+                    f"挽单方案 {res.get('offer_id')}「{res.get('title', '')}」已接受；不调用退款工具",
+                ),
+            ]
+            return {
+                **base_reset,
+                "intent": "aftersales",
+                "confidence": 1.0,
+                "router_sentiment": None,
+                "clarify_count": 0,
+                "save_sale": card,
+                "save_sale_confirmed": True,
+                "final": final,
+                "thought_chain": chain,
+            }
+    if decision and decision.get("action") == "reject":
+        order_id = decision.get("order_id") or None
+        await asyncio.to_thread(save_sale_mod.reject_pending, session_id=sid, order_id=order_id)
+        card = await asyncio.to_thread(save_sale_mod.latest_card, session_id=sid, order_id=order_id)
+        _step("router", "识别到客户拒绝挽单方案，标记 rejected 后继续原退款链路")
+        chain = [
+            _thought("router", user_text, "aftersales", "Save-the-Sale 拒绝回复 · 确定性转售后继续退款链路"),
+        ]
+        return {
+            **base_reset,
+            "intent": "aftersales",
+            "confidence": 1.0,
+            "router_sentiment": None,
+            "clarify_count": 0,
+            "save_sale": card,
+            "handoff": {"from": "router", "to": "aftersales", "reason": "客户拒绝挽单方案，继续原退款链路"},
+            "thought_chain": chain,
+        }
+
+    raw_intent, confidence, sentiment = await router_mod.classify(state["messages"])
+    prev_clarify = int(state.get("clarify_count") or 0)
+    low = raw_intent != "escalation" and (
+        raw_intent == "clarify" or confidence < router_mod.LOW_CONFIDENCE_THRESHOLD
+    )
+    clarify_count = (prev_clarify + 1) if low else 0
+    current_intent = "clarify" if low else raw_intent
+
+    hit = escalation_mod.check_escalation(
+        user_text,
+        _history_for_rules(state),
+        clarify_round=clarify_count if low else 0,
+        router_intent="clarify" if low else raw_intent,
+    )
+    detail = f"置信度 {confidence:.2f}"
+    if sentiment:
+        detail += f" · 情绪{sentiment['label']}"
+    guard_note = state.get("guard_note") or ""
+    if guard_note:
+        detail += f" · {guard_note}"
+    if low:
+        detail += " · 低置信度/澄清→clarify"
+    chain: list[dict] = [_thought("router", user_text, current_intent, detail)]
+    handoff: dict | None = None
+    reason = ""
+    if hit:
+        chain[0]["output"] = "escalation"
+        chain[0]["detail"] = f"{detail} · 转人工规则命中 {hit.rule_id}"
+        chain.append({
+            "agent": "escalation_check",
+            "status": "completed",
+            "input": user_text,
+            "output": f"{hit.rule_id} 命中 · {hit.rule_name}",
+            "detail": hit.reason,
+            "rule_id": hit.rule_id,
+            "rule_name": hit.rule_name,
+            "reason": hit.reason,
+        })
+        current_intent = "escalation"
+        clarify_count = 0
+        reason = f"转人工规则 {hit.rule_id} 命中：{hit.reason}"
+    else:
+        reason = _router_handoff_reason(current_intent, user_text, confidence)
+    if reason:
+        handoff = {"from": "router", "to": current_intent, "reason": reason}
+        chain.append(_handoff_thought("router", current_intent, user_text, reason))
+
+    return {
+        **base_reset,
+        "intent": current_intent,
+        "confidence": confidence,
+        "router_sentiment": sentiment,
+        "clarify_count": clarify_count,
+        "handoff": handoff,
         "thought_chain": chain,
     }
 
 
 async def clarify_node(state: AgentState) -> dict:
-    """意图不明 → 生成一句追问，不误进专业 Agent。"""
-    _step("clarify", "意图不明确，生成澄清追问")
-    msgs = [
-        {"role": "system", "content": "客户的问题意图不明确。用一句话友好地追问：客户是想咨询/选购商品，还是查询已有订单或售后问题？直接输出追问，不要前缀。"},
-        *state["messages"],
-    ]
-    question, chunks = await stream_text(msgs, temperature=0.0)
-    if not question:
-        question = "请问您是想咨询商品，还是查询已有订单呢？"
-        chunks = None
-    final = _emit_final_deltas(question, chunks)
+    """意图不明/低置信 → 确定性追问（缺订单号问单号，缺意图问三选一）；不调用 LLM。"""
+    user_text = _user_text_of(state)
+    question = _clarify_question(user_text)
+    _step("clarify", question)
+    final = _emit_final_deltas(question)
+    round_no = int(state.get("clarify_count") or 0)
+    detail = f"第 {round_no} 次追问澄清（确定性规则）" if round_no else "意图不明，追问澄清"
     return {
         "final": final,
-        "thought_chain": [*state.get("thought_chain", []), _thought("clarify", _user_text_of(state), final, "意图不明，追问澄清")],
+        "thought_chain": [*state.get("thought_chain", []), _thought("clarify", user_text, final, detail)],
     }
 
 
@@ -419,8 +574,17 @@ async def _run_react(
             if status == "ok" and _tool_failed(result):
                 status = "error"
             _step_result(name, _brief_result(result), status)
-            # 600 字：终审要看全关键数字（售后状态/库存/运单），200 会截断
-            evidence.append({"tool": name, "args": args, "result": result[:600]})
+            if name == "save_sale" and status == "ok":
+                try:
+                    parsed_ss = json.loads(result)
+                    tracker = _SAVE_SALE_TRACKER.get()
+                    if tracker is not None and isinstance(parsed_ss, dict):
+                        tracker.append(parsed_ss)
+                except (json.JSONDecodeError, TypeError):
+                    pass
+            # 600 字：终审要看全关键数字（售后状态/库存/运单）；save_sale 含 4 个方案需更长证据
+            evidence_limit = TOOL_RESULT_MAX_CHARS if name == "save_sale" else 600
+            evidence.append({"tool": name, "args": args, "result": result[:evidence_limit]})
             # token 预算：超限截断并标注，防真实大库撑爆上下文
             content = (
                 result
@@ -499,15 +663,56 @@ async def aftersales_node(state: AgentState) -> dict:
     detail = "进入售后专家" if not feedback else f"终审反思第 {round_no} 轮：带缺陷反馈重跑售后专家"
     if handoff.get("to") == "aftersales" and handoff.get("from") != "router":
         detail += f" · 接手 {handoff.get('from')}→aftersales handoff"
+    user_text = _user_text_of(state)
+    sid = save_sale_mod.CURRENT_SESSION_ID.get()
+    system_prompt = AFTERSALES_SYSTEM
+    pre_result: dict | None = None
+
+    # 确定性挽单：明确退款/退货诉求 + 订单号 → 先生成方案卡（不依赖 LLM 是否想起调工具）
+    trigger, order_id = _save_sale_trigger(user_text)
+    existing_card = state.get("save_sale") or {}
+    if trigger and order_id and existing_card.get("status") != "rejected":
+        pre = await asyncio.to_thread(
+            save_sale_mod.create_offers, order_id, sid, "客户提出退款/退货",
+        )
+        pending = [o for o in (pre.get("offers") or []) if o.get("status") == "pending"]
+        if pre.get("ok") and pending and not pre.get("rejected_before") and not pre.get("already_accepted"):
+            pre_result = pre
+            detail += f" · Save-the-Sale 生成 {len(pending)} 个挽单方案"
+            system_prompt = AFTERSALES_SYSTEM + _save_sale_note(pre)
+            tracker = _SAVE_SALE_TRACKER.get()
+            if tracker is not None:
+                tracker.append(pre)
     _step("aftersales", detail)
+    if pre_result is not None:
+        pending_count = len([o for o in (pre_result.get("offers") or []) if o.get("status") == "pending"])
+        _step_result(
+            "save_sale",
+            f"order_id={pre_result.get('order_id', '')}, offers={pending_count}, status=pending",
+            "ok",
+        )
     text, new_evidence, new_kb = await _run_react(
-        state["messages"], AFTERSALES_TOOLS, AFTERSALES_SYSTEM,
+        state["messages"], AFTERSALES_TOOLS, system_prompt,
         agent="aftersales", feedback=feedback,
     )
+    if pre_result is not None and not any(e.get("tool") == "save_sale" for e in new_evidence):
+        new_evidence.insert(0, {
+            "tool": "save_sale",
+            "args": {"action": "create", "order_id": pre_result.get("order_id", "")},
+            "result": json.dumps(pre_result, ensure_ascii=False)[:2000],
+        })
     result = _specialist_result(
         state, "aftersales", text, new_evidence, new_kb,
         detail=detail, is_reflection=bool(feedback),
     )
+    tracker = _SAVE_SALE_TRACKER.get() or []
+    if tracker:
+        card_order = next((t.get("order_id") for t in reversed(tracker) if t.get("order_id")), None)
+        card = await asyncio.to_thread(
+            save_sale_mod.latest_card, session_id=sid, order_id=card_order,
+        )
+        if card is not None:
+            result["save_sale"] = card
     if state.get("intent") == "presales":
         # presales→aftersales 真交接后，本轮最终意图归售后（router 信息保留原始分类）
         result["intent"] = "aftersales"
@@ -712,6 +917,8 @@ async def review_node(state: AgentState) -> dict:
 # ── 路由条件 ─────────────────────────────────────────
 
 def _route(state: AgentState) -> str:
+    if state.get("save_sale_confirmed"):
+        return END
     return state.get("intent", "clarify")
 
 
@@ -771,6 +978,7 @@ def build_graph():
         "presales": "presales",
         "aftersales": "aftersales",
         "escalation": "escalation",
+        END: END,
     })
     # 售前 → 售后真 handoff 边（条件边：handoff 状态为 presales→aftersales 时走这条）
     builder.add_conditional_edges("presales", _presales_route, {
@@ -819,6 +1027,7 @@ def _blocked_result(user_text: str) -> dict:
         "thought_chain": chain,
         "kb_hits": [],
         "router": {"intent": "clarify", "confidence": 0.0, "sentiment": None},
+        "save_sale": None,
     }
 
 
@@ -850,18 +1059,34 @@ async def _invoke_graph(
     initial: dict[str, Any] = {"messages": messages}
     if guard_note:
         initial["guard_note"] = guard_note
-    result = await _graph.ainvoke(initial, config=config)
-    return {
-        "final": result.get("final", ""),
-        "thought_chain": result.get("thought_chain", []),
-        "kb_hits": result.get("kb_hits", []),
-        "router": {
-            "intent": result.get("intent", ""),
-            "confidence": result.get("confidence", 0.0),
-            "sentiment": result.get("router_sentiment"),
-        },
-        "reflection_round": result.get("reflection_round", 0),
-    }
+    session_token = save_sale_mod.CURRENT_SESSION_ID.set(thread_id)
+    tracker: list[dict] = []
+    tracker_token = _SAVE_SALE_TRACKER.set(tracker)
+    try:
+        result = await _graph.ainvoke(initial, config=config)
+        save_sale_card = result.get("save_sale")
+        if save_sale_card is None and tracker:
+            card_order = next(
+                (t.get("order_id") for t in reversed(tracker) if t.get("order_id")), None
+            )
+            save_sale_card = await asyncio.to_thread(
+                save_sale_mod.latest_card, session_id=thread_id, order_id=card_order,
+            )
+        return {
+            "final": result.get("final", ""),
+            "thought_chain": result.get("thought_chain", []),
+            "kb_hits": result.get("kb_hits", []),
+            "router": {
+                "intent": result.get("intent", ""),
+                "confidence": result.get("confidence", 0.0),
+                "sentiment": result.get("router_sentiment"),
+            },
+            "reflection_round": result.get("reflection_round", 0),
+            "save_sale": save_sale_card,
+        }
+    finally:
+        save_sale_mod.CURRENT_SESSION_ID.reset(session_token)
+        _SAVE_SALE_TRACKER.reset(tracker_token)
 
 
 def _done_event(result: dict) -> dict:
@@ -874,6 +1099,7 @@ def _done_event(result: dict) -> dict:
         "kb_hits": result.get("kb_hits", []),
         "router": result.get("router", {}),
         "final": result.get("final", ""),
+        "save_sale": result.get("save_sale"),
     }
 
 

@@ -37,6 +37,8 @@ ROUTER_SYSTEM = """你是电商客服的意图路由，把客户最新一条消�
 
 _VALID_INTENTS = {"presales", "aftersales", "escalation", "clarify"}
 _VALID_SENTIMENTS = {"angry", "anxious", "frustrated", "neutral", "positive"}
+# 可运营配置位：低于该置信度时 graph 转 clarify 续问（不直接进专家）；连续第 3 次触发规则⑤转人工
+LOW_CONFIDENCE_THRESHOLD = 0.55
 
 
 def _parse_sentiment(raw: object) -> dict | None:

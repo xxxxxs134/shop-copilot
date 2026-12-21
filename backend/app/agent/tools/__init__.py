@@ -71,3 +71,7 @@ def doc_summary(obj: Any, limit: int = 120) -> str:
     text = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
     text = text.replace("\n", " ")
     return text[:limit] + ("…" if len(text) > limit else "")
+
+
+# 挽单引擎工具随注册表加载（register() 副作用注册 save_sale；放文件末尾避免循环导入）
+from . import save_sale as _save_sale  # noqa: E402,F401

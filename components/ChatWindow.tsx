@@ -12,7 +12,8 @@ import { CitationCard } from './CitationCard';
 import { OrderDetailCard } from './OrderDetailCard';
 import { EscalationCard } from './EscalationCard';
 import { EscalateDialog } from './EscalateDialog';
-import { runAgentStream, type AgentRunState } from '@/lib/agentRun';
+import { OfferCard } from './OfferCard';
+import { runAgentStream, type AgentRunState, type SaveSaleCard } from '@/lib/agentRun';
 import { requestEscalation, type EscalationData } from '@/lib/escalateClient';
 import { useSessions, DEFAULT_TITLE } from '@/lib/useSessions';
 import { ragSearch, type AgentMessage, type CitationSource } from '@/lib/sessionsClient';
@@ -124,6 +125,8 @@ export function ChatWindow() {
 
   // ── Agent 模式 ──
   const [agentMessages, setAgentMessages] = useState<AgentMessage[]>([]);
+  // 挽单方案卡：按 assistant 消息 id 保存（不改 AgentMessage / sessions 持久化契约）
+  const [saveSaleCards, setSaveSaleCards] = useState<Record<string, SaveSaleCard>>({});
   const [agentStreaming, setAgentStreaming] = useState(false);
   const [agentError, setAgentError] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
@@ -185,10 +188,12 @@ export function ChatWindow() {
         };
       });
       setFailedTurn(null);
+      setSaveSaleCards({});
       setAgentMessages(normalized);
     },
     onSessionClosed: () => {
       setFailedTurn(null);
+      setSaveSaleCards({});
       setAgentMessages([]);
     },
   });
@@ -331,6 +336,21 @@ export function ChatWindow() {
   // ── Agent 单轮执行（handleSubmit / regenerateAgent / 重试共用）──
   /** 把合批后的流式状态写到最后一条 assistant（按 id 校验，防止会话切换后写串） */
   const applyRunState = useCallback((assistantId: string, st: AgentRunState) => {
+    // 挽单卡随 done 到达：同订单旧卡同步为最新状态，保证接受/拒绝后所有历史卡片状态一致
+    if (st.saveSale) {
+      const card = st.saveSale;
+      setSaveSaleCards((prev) => {
+        const entries = Object.entries(prev);
+        const hasSameOrder = entries.some(([, old]) => old.order_id === card.order_id);
+        const next: Record<string, SaveSaleCard> = {};
+        for (const [id, old] of entries) {
+          next[id] = old.order_id === card.order_id ? card : old;
+        }
+        // 同订单已有卡片：只更新旧卡状态（接受/拒绝后不重复贴一张新卡）
+        if (!hasSameOrder) next[assistantId] = card;
+        return next;
+      });
+    }
     setAgentMessages((prev) => {
       const next = [...prev];
       // 路由意图回填到本轮 user 消息（done 时随 routerInfo 到达）
@@ -432,6 +452,16 @@ export function ChatWindow() {
     if (agentStreaming) return;
     const last = agentMessages[agentMessages.length - 1];
     if (!last || last.role !== 'assistant') return;
+    const lastId = last.id;
+    if (lastId) {
+      // 移除被删 assistant 的挽单卡，避免重跑后因「同订单已有卡片」导致新卡不显示
+      setSaveSaleCards((prev) => {
+        if (!(lastId in prev)) return prev;
+        const next = { ...prev };
+        delete next[lastId];
+        return next;
+      });
+    }
     const without = agentMessages.slice(0, -1);
     const lastUser = without[without.length - 1];
     if (!lastUser || lastUser.role !== 'user') return;
@@ -705,6 +735,7 @@ export function ChatWindow() {
                   {agentMessages.map((m, i) => {
                     const isLast = i === agentMessages.length - 1;
                     const isLive = agentStreaming && isLast;
+                    const offerCard = m.id ? saveSaleCards[m.id] : undefined;
                     return (
                       <div key={messageKey(m, i)} className="space-y-2">
                         <MessageProcess message={m} streaming={isLive} />
@@ -717,6 +748,18 @@ export function ChatWindow() {
                           onRegenerate={isLast ? regenerateAgent : noop}
                           intent={m.intent}
                         />
+                        {offerCard && (
+                          <OfferCard
+                            card={offerCard}
+                            busy={busy}
+                            onSelect={(offer) => {
+                              if (busy) return;
+                              void submitText(
+                                `我选这个挽单方案：${offer.title}（offer_id=${offer.offer_id}）`,
+                              );
+                            }}
+                          />
+                        )}
                       </div>
                     );
                   })}

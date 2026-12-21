@@ -15,6 +15,25 @@ import { streamAgent } from './agentClient';
 import type { RouterInfo, ThoughtStep } from './agentClient';
 import type { AgentStep } from '@/components/AgentSteps';
 
+export interface SaveSaleOffer {
+  offer_id: string;
+  session_id?: string;
+  order_id?: string;
+  type: string;
+  title: string;
+  reason: string;
+  status: string;
+  created_at?: string;
+}
+
+export interface SaveSaleCard {
+  order_id: string;
+  session_id?: string;
+  status: string;
+  offers: SaveSaleOffer[];
+  accepted_offer?: SaveSaleOffer;
+}
+
 export interface AgentRunState {
   text: string;
   steps: AgentStep[];
@@ -22,6 +41,8 @@ export interface AgentRunState {
   kbHits: Array<{ title: string; category: string; text: string }>;
   /** 路由意图+情绪（done 时到达，前端回填到 user 消息 chip） */
   routerInfo?: RouterInfo;
+  /** 挽单方案卡（done 时到达；无则 null/undefined） */
+  saveSale?: SaveSaleCard | null;
 }
 
 /** 任意 SSE 字段值 → 可渲染字符串（后端字段偶发非 string 时兜底，避免对象直接进 JSX） */
@@ -41,6 +62,47 @@ function argsBrief(args: Record<string, unknown> | undefined): string {
   return Object.entries(args)
     .map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`)
     .join(' · ');
+}
+
+/** done 事件里的 save_sale 结构校验（仅接受带 offers 的对象；字段缺失兜底为空串） */
+function parseSaveSale(raw: unknown): SaveSaleCard | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (!Array.isArray(r.offers)) return null;
+  const text = (v: unknown) => (typeof v === 'string' ? v : '');
+  const offers: SaveSaleOffer[] = [];
+  for (const item of r.offers) {
+    if (!item || typeof item !== 'object') continue;
+    const o = item as Record<string, unknown>;
+    const offer_id = text(o.offer_id);
+    if (!offer_id) continue;
+    offers.push({
+      offer_id,
+      session_id: text(o.session_id),
+      order_id: text(o.order_id),
+      type: text(o.type),
+      title: text(o.title),
+      reason: text(o.reason),
+      status: text(o.status) || 'pending',
+      created_at: text(o.created_at),
+    });
+  }
+  if (offers.length === 0) return null;
+  const acceptedRaw = r.accepted_offer;
+  const acceptedId =
+    acceptedRaw && typeof acceptedRaw === 'object'
+      ? text((acceptedRaw as Record<string, unknown>).offer_id)
+      : '';
+  const accepted_offer = acceptedId
+    ? offers.find((o) => o.offer_id === acceptedId)
+    : undefined;
+  return {
+    order_id: text(r.order_id) || offers[0]?.order_id || '',
+    session_id: text(r.session_id),
+    status: text(r.status) || 'pending',
+    offers,
+    ...(accepted_offer ? { accepted_offer } : {}),
+  };
 }
 
 /**
@@ -64,10 +126,11 @@ export async function runAgentStream(
   let thoughtChain: ThoughtStep[] = [];
   let kbHits: Array<{ title: string; category: string; text: string }> = [];
   let routerInfo: RouterInfo | undefined;
+  let saveSale: SaveSaleCard | null = null;
   let counter = 0;
   // 记录每个步骤的开始时刻，step_result 到达时算出耗时
   const stepStartedAt = new Map<string, number>();
-  const emit = () => onUpdate({ text, steps, thoughtChain, kbHits, routerInfo });
+  const emit = () => onUpdate({ text, steps, thoughtChain, kbHits, routerInfo, saveSale });
 
   try {
     for await (const evt of streamAgent(message, history, signal, threadId)) {
@@ -154,6 +217,7 @@ export async function runAgentStream(
         }
         kbHits = evt.kb_hits ?? [];
         routerInfo = evt.router;
+        saveSale = parseSaveSale((evt as { save_sale?: unknown }).save_sale);
         emit();
         break;
       }

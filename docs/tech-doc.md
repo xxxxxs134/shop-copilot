@@ -12,7 +12,7 @@ pre { font-size: 7.6pt; line-height: 1.28; }
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | **v1.4 · 2026-11-16** |
+| 文档版本 | **v1.5 · 2026-12-21** |
 | 团队 | 邢博、刘庆昊、孔克铮 |
 | 学校 | 河北传媒学院 |
 | 专业 | 人工智能 |
@@ -496,6 +496,22 @@ Agent 主链路是**事件级真流式**，一条 SSE 连接内先后发四类�
 
 会话切换有四层防护：debounce 1.5s 延迟 `PUT` 全量覆盖并在切换前 flush；`signature(id, messages)` 与 `savedSigRef` 比对，相同则跳过；`loadingRef` 在加载窗口内禁止 flush；`activeIdRef` 让回调闭包读 ref 而非 state。会话 API 用 `PUT /messages` 覆盖消息，`PATCH` 改标题或模式，`DELETE` 删除；删除是两步确认，自动标题在首条消息发送时写入。
 
+### 5.8 挽单引擎 Save-the-Sale
+
+客户提出退款/退货时，售后链路先走挽单而不是直接退款：`save_sale(action=create, order_id)` 生成 2–4 个替代方案（换尺码 / 换同款 / 延期发货 / 优惠券补偿，模板在 `OFFER_TEMPLATES` 可运营配置），落库 `data/app.db` 的 `save_sale_offers` 表；前端 `OfferCard` 渲染方案卡，点「选这个」或回复关键词（「换 XL」「要优惠券」）由 `detect_reply` 命中 → `accept` 置 `accepted` 并确认换货/延期/补偿，**不执行退款**；明确拒绝（「直接退」「就要退」）→ `reject` 置 `rejected`，才继续原退款链路。方案卡状态与历史消息对齐（同一 assistant 消息 id 绑定卡片，切换会话后状态一致）。HTTP 面：`GET /v1/save-sale/offers`、`POST .../accept`、`POST .../reject`。
+
+### 5.9 确定性转人工规则引擎
+
+转人工不只靠 LLM 意图判断，另有零 LLM、可审计的规则引擎 `escalation.py`：**R1** 显式要求人工、**R2** 愤怒且连续 ≥2 轮、**R3** 同一意图重复 ≥3 轮未解决、**R4** 退款意图且金额 >500 元、**R5** 连续第 3 次低置信 clarify。命中即返回规则名与理由，可直接写入 SSE `step_result` 与思维链；阈值与词典集中在「可运营配置位」。自测 `python -m backend.app.agent.escalation_selftest` 覆盖 5 条规则，**5/5 命中**。
+
+### 5.10 主动服务闭环
+
+被动等问之外，系统可按事件主动触达：`POST /v1/proactive/events` 接入 `logistics_delay` / `refund_failed`，规则层（纯函数、无 IO、可单测）判定四件事——是否打扰、去重键、风险等级、触达对象。硬约束：静默时段 22:00–08:00 延后、同用户 24h 最多 1 次、同 `dedupe_key` 幂等只建一单、物流延迟须 >24h 才播、退款 opt-out 抑制。`low` 风险自动写入会话草稿，`high` 待人工 `approve` 后触达；另有 `GET /v1/proactive/cases`、`POST .../suppress`。草拟优先 LLM，失败降级模板文案。自测 `python -m backend.app.proactive.selftest`：**11/11 PASS**。
+
+### 5.11 经营指标看板
+
+`GET /v1/metrics/dashboard` 只读聚合三个库：`data/app.db`（今日会话、消息、意图分布、转人工率、首响、挽单率）、`data/store.db`（订单/售后基线与 30 日趋势）、`data/proactive.db`（已触达数）。口径不估算不虚构——缺失即 0 且 `degraded=true` 并列出 `degraded_fields`；首响从前端消息 id 时间戳还原。`/overview` 页 `OverviewDashboard` 经同源代理拉取，渲染 KPI、意图分布、日趋势与边界说明。
+
 ---
 
 ## 6 测试与部署
@@ -514,6 +530,10 @@ Agent 主链路是**事件级真流式**，一条 SSE 连接内先后发四类�
 | MCP | Inspector 调 4 工具 | `npx @modelcontextprotocol/inspector` | 4 tools 可用 |
 | 浏览器验收 | 3 页 × 1440/390 | Playwright | 无横向滚动，console error 为空 |
 | 退款路径 | 只读预检 + 平台自助引导 | 001 退 80，预览 80 / 159.8 / 79.8 | 不执行退款，不越权动钱 |
+| 转人工规则 | 5 条确定性规则 | `python -m backend.app.agent.escalation_selftest` | **5/5 命中** |
+| 主动服务 | 去重/静默/频控/风险/降级 | `python -m backend.app.proactive.selftest` | **11/11 PASS** |
+| 挽单两段式 | 方案生成→接受/拒绝，不直退 | 对话回归 + `GET /v1/save-sale/offers` | 拒绝后才进退款链 |
+| 经营看板 | 三库只读聚合 | `GET /v1/metrics/dashboard` | degraded 字段如实上报 |
 
 ### 6.2 结果说明
 
@@ -605,23 +625,27 @@ npm run start                                  # 生产模式，默认 3000
 
 **A7 社会价值：中小商家可负担的智能客服。** 传统智能客服按坐席或按量收费，中小商家既用不起也养不起。店智 Copilot 走「本地部署 + 开源模型接入 + 种子数据可换真实源」路线：LLM 只需一个 API Key，RAG 嵌入用本地 fastembed 不依赖付费向量库，SQLite 单文件存储零运维；咨询即办理把「问完再转人工办」压缩成一问一答，减少客服排队与重复解释；投诉方案生成让新手客服也能按标准口径安抚与升级，降低培训成本；两段式门控与退款只读预检把误操作风险挡在结构层，保护消费者资金安全。对应评分点：实用性 30%、选题创新 10%。
 
+**A8 挽单引擎把「退款流失」变成「留客机会」。** 对标电商挽单实践：退/换诉求先出 2–4 个可点选替代方案（换码/换款/延期/券），接受即登记不执行退款，拒绝才放行原链路——流失率从「一键退」变成可运营漏斗，方案模板与识别规则可配置。对应评分点：实用性 30%、Agent/工作流 8%。
+
+**A9 规则引擎 + 主动服务构成企业级运营闭环。** 转人工 5 条确定性规则零 LLM、可审计可自测；主动服务按物流延迟/退款失败事件在静默、频控、去重、风险分级约束下触达，低风险自动进会话、高风险人工审批。加上三库只读经营看板，形成「被动办理 → 主动关怀 → 指标回看」闭环，而不是单点聊天演示。对应评分点：Agent/工作流 8%、AI 安全可控 4%、实用性 30%。
+
 ### 7.3 创新点与评分维度映射
 
 | 评分维度 | 权重 | 对应创新点 | 可演示证据 |
 |---|---|---|---|
 | 选题创新 | 10% | A1、A3 | 退款受阻诊断、投诉处理方案 |
 | 技术方案创新 | 8% | T2、T3 | 双通道注册表、同源引用 |
-| 交互创新 | 7% | A2、A4 | 两入口、多 Agent 过程面板、订单卡 |
-| 实用性 | 30% | A1、A2、A3、A6、T4 | 12 段场景、商家知识库编辑即生效、DataProvider 换源不改编排 |
+| 交互创新 | 7% | A2、A4 | 两入口、多 Agent 过程面板、订单卡、挽单方案卡 |
+| 实用性 | 30% | A1、A2、A3、A6、A8、A9、T4 | 12 段场景、知识库编辑即生效、DataProvider 换源、挽单漏斗、主动服务 |
 | AI 大模型集成 | 8% | T3 | 流式回答、结构化输出、角标 |
-| Agent/工作流 | 8% | T1、T2 | 7 个客服工具（按工具位 8 个）、LangGraph 编排、退款预检 + 办理类两段式 |
+| Agent/工作流 | 8% | T1、T2、A8、A9 | 8 个客服工具、LangGraph、两段式、规则引擎、主动服务 |
 | RAG | 6% | T3、T4 | 90% 自测、v1/v2 评测、溯源 |
 | 多模态 | 5% | 4.5 节 | 商品图生成文案、语音输入 |
-| AI 安全可控 | 4% | T1 | 令牌、确认、幂等、审计 |
+| AI 安全可控 | 4% | T1、A9 | 令牌、确认、幂等、审计、静默/频控/审批 |
 | MCP/工具集成 | 4% | T2 | Inspector 调 4 工具 |
-| 前端工程 | 10% | A2、A4、A5 | TS strict、三层错误边界、rAF 合批、双视口、组件化 |
+| 前端工程 | 10% | A2、A4、A5 | TS strict、三层错误边界、rAF 合批、双视口、组件化、看板 |
 
-社会价值不是独立计分项，但贯穿 A1、A3、A6、A7：咨询即办理与投诉方案降低商家人力成本，本地部署与可换数据源降低中小商家接入门槛，门控与只读预检保护消费者资金安全。
+社会价值不是独立计分项，但贯穿 A1、A3、A6、A7、A9：咨询即办理与投诉方案降低商家人力成本，挽单与主动服务减少流失与重复进线，本地部署与可换数据源降低中小商家接入门槛，门控与只读预检保护消费者资金安全。
 
 ---
 
@@ -676,6 +700,14 @@ P8 的长会话压缩目前只是设计储备，未实现；当前采用全量�
 | GET/PATCH/DELETE | `/v1/sessions/{id}` | 恢复/改名/删除 |
 | PUT | `/v1/sessions/{id}/messages` | 覆盖消息 |
 | POST | `/v1/escalate` | 投诉方案 |
+| GET | `/v1/save-sale/offers` | 挽单方案列表 |
+| POST | `/v1/save-sale/offers/{id}/accept` | 接受挽单（不退款） |
+| POST | `/v1/save-sale/offers/{id}/reject` | 拒绝挽单，放行退款链 |
+| POST | `/v1/proactive/events` | 主动服务事件接入（幂等） |
+| GET | `/v1/proactive/cases` | 主动工单列表 |
+| POST | `/v1/proactive/cases/{id}/approve` | 高风险审批并触达 |
+| POST | `/v1/proactive/cases/{id}/suppress` | 人工抑制工单 |
+| GET | `/v1/metrics/dashboard` | 经营指标看板（只读聚合） |
 
 ### 附录 B 环境变量清单
 
@@ -705,6 +737,8 @@ python -m backend.app.agent.seed_store
 python -m backend.app.rag.selftest
 python -m backend.app.rag.eval
 python -m backend.app.rag.eval_v2
+python -m backend.app.agent.escalation_selftest
+python -m backend.app.proactive.selftest
 npx tsc --noEmit
 npm run lint
 npm run build
@@ -716,4 +750,4 @@ npx @modelcontextprotocol/inspector python -m backend.mcp_server
 
 ---
 
-_文档版本 v1.4 · 2026-11-16 · 按客户侧智能客服 Agent 重构：LangGraph 多 Agent 编排、1 个客户入口 + 1 个商家知识库后台 + 1 个系统概览页、售前 2 + 售后 6 个主链路工具、四类 Router 意图与冒烟 10/10 口径同步。_
+_文档版本 v1.5 · 2026-12-21 · 按客户侧智能客服 Agent 重构：LangGraph 多 Agent 编排、1 个客户入口 + 1 个商家知识库后台 + 1 个系统概览页、售前 2 + 售后 6 个主链路工具、四类 Router 意图与冒烟 10/10 口径同步。_

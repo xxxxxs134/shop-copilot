@@ -37,6 +37,7 @@ from .api_escalation import router as escalation_router
 from .api.routes_save_sale import router as save_sale_router
 from .api.routes_proactive import proactive_router
 from .api.routes_metrics import metrics_router
+from .api.routes_tickets import tickets_router
 from .errors import (
     ProblemException,
     config_error,
@@ -108,6 +109,7 @@ app.include_router(escalation_router)
 app.include_router(save_sale_router)
 app.include_router(proactive_router)
 app.include_router(metrics_router)
+app.include_router(tickets_router)
 
 # 统一错误协议（RFC 9457 problem+json），见 docs/plan-error-handling.md
 register_error_handlers(app)

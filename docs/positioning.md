@@ -10,7 +10,7 @@
 
 - 产品名：店智 Copilot
 - 品类：电商智能客服 Agent（售前 + 售后全链路）
-- 形态：1 个客户入口（`/chat`）+ 1 个商家知识库后台（`/kb`）+ 1 个系统概览页（`/overview`）；`/kb` 不是客户功能，是商家侧 RAG 配置台
+- 形态：1 个客户入口（`/chat`）+ 1 个商家知识库后台（`/kb`）+ 1 个系统概览页（`/overview`）+ 1 个坐席工作台（`/workbench`）；`/kb` 不是客户功能，是商家侧 RAG 配置台；`/workbench` 是商家坐席侧工单队列（转人工落库后领取/结单），不是客户功能
 - 是什么：基于 LangGraph 的多 Agent 客服，Router 分流 + 售前/售后专业 Agent + 终审防幻觉
 - 不是什么：不是运营数据后台 / 数据看板；`/kb` 只做知识运营，不做订单/商品 CRUD；`/overview` 只陈述事实基线，不做经营指标
 
@@ -47,7 +47,7 @@
 
 ## 边界
 
-- 客服是核心，不做运营后台 / 数据看板 / ERP 全量 CRUD。
+- 客服是核心，不做运营后台 / 数据看板 / ERP 全量 CRUD；坐席工作台只承接转人工工单的领取与结单，不做全量工单 CRM。
 - 改地址/拦截/退换等敏感操作走「校验 → 客户确认 → 执行」两段式门控；退款不越权代办，引导平台订单页自助申请。
 - 演示数据为本地模拟数据（种子库），未接平台真实授权；接真实电商数据库只需实现一个 `DataProvider` 接口。
 
@@ -59,7 +59,7 @@
 | 商品 | 12 个 SKU | `data/store.db`（`backend/app/agent/seed_store.py` 生成） |
 | 种子订单 | 20 单 | `data/store.db` |
 | Agent 工具 | 售前 2 + 售后 6 | `backend/app/agent/graph.py` |
-| 页面 | 3 个页面：`/chat`（客户入口）+ `/kb`（商家知识库后台）+ `/overview`（系统概览） | `app/**/page.tsx` |
+| 页面 | 4 个页面：`/chat`（客户入口）+ `/kb`（商家知识库后台）+ `/overview`（系统概览）+ `/workbench`（坐席工作台） | `app/**/page.tsx` |
 | Agent 编排 | LangGraph StateGraph（Router→Specialist→Review） | `backend/app/agent/graph.py` |
 | 前端 | Next.js 16.4 + TypeScript strict + Tailwind 3.4 | `package.json` |
 | 后端 | Python 3.12 + FastAPI（AI 能力唯一接入层） | `backend/app/main.py` |

@@ -1,7 +1,7 @@
 # 提交前检查单（店智 Copilot）
 
 > 用法：提交前从上到下走一遍，每项打勾。预计 10 分钟（不含录视频）。
-> 最近一次核验：2026-11-16
+> 最近一次核验：2026-12-25
 
 ## 0. 只有人能做的三件事
 
@@ -33,21 +33,22 @@ npm run build
 node scripts/smoke.mjs
 ```
 - [ ] 前三条退出码 0
-- [ ] smoke **10/10 PASS**，退出码 0（需 3000 + 8000 已启动）
+- [ ] smoke **13/13 PASS**，退出码 0（需 3000 + 8000 已启动）
 
 ## 3. 文档事实一致性（2 min）
 
 ```powershell
-# 43 篇语料 / 12 段场景 / 20 单种子 / 1 个客户入口 + 1 个商家知识后台 + 1 个系统概览
+# 43 篇语料 / 12 段场景 / 20 单种子 / 1 个客户入口 + 1 个商家知识后台 + 1 个系统概览 + 1 个坐席工作台
 (Get-ChildItem data\raw -Filter *.md).Count          # 43
 (Select-String docs\scenarios.md -Pattern '^## 场景 ').Count
 python -c "import sqlite3;print(sqlite3.connect('data/store.db').execute('select count(*) from orders').fetchone()[0])"
 
 # PDF：页数与口径
-python -c "from pypdf import PdfReader;r=PdfReader('docs/tech-doc.pdf');t=''.join((p.extract_text() or '') for p in r.pages);print(len(r.pages), '43 篇' in t, '40 篇' in t, 'v1.5' in t)"
+python -c "from pypdf import PdfReader;r=PdfReader('docs/tech-doc.pdf');t=''.join((p.extract_text() or '') for p in r.pages);print(len(r.pages), '43 篇' in t, '40 篇' in t, 'v1.6' in t)"
 ```
-- [ ] 43 / 12 / 20 与页面口径（1 个客户入口 + 1 个商家知识后台 + 1 个系统概览）和 README、`docs/positioning.md` 一致
-- [ ] PDF ≤30 页，且输出 `18 True False True`（18 页 / 含 43 篇 / 不含 40 篇 / v1.5）
+- [ ] 43 / 12 / 20 与页面口径（1 个客户入口 + 1 个商家知识后台 + 1 个系统概览 + 1 个坐席工作台）和 README、`docs/positioning.md` 一致
+- [ ] PDF ≤30 页，且输出含 `True False True`（含 43 篇 / 不含 40 篇 / v1.6）
+- [ ] 工单链路抽测：对话发「我要转人工」→ `done` 带 `transfer_ticket` → `/workbench` 可见新单
 - [ ] 禁用词只出现在竞品对比或「禁止表述」语境：
   `git grep -n -E "AI 工作台|运营工作台|客服工作台|一键转人工|转人工协同"`
 
@@ -61,12 +62,12 @@ git push -u origin master
 ```
 - [ ] 工作区干净（无未提交改动）
 - [ ] 远端仓库为 **Public**，默认分支可访问
-- [ ] 仓库首页 README 能直接看到：定位、三个入口（客服对话/知识库后台/系统概览）、运行步骤、团队信息
+- [ ] 仓库首页 README 能直接看到：定位、四个入口（客服对话/知识库后台/系统概览/坐席工作台）、运行步骤、团队信息
 
 ## 5. 提交物清单
 
 - [ ] 代码仓库链接（Public）
-- [ ] `docs/tech-doc.pdf`（v1.5，18 页）
+- [ ] `docs/tech-doc.pdf`（v1.6）
 - [ ] 演示视频 MP4（5–8 min，1080p）
 - [ ] README（含团队信息、架构、快速开始）
 - [ ] `.env.example` + `backend/.env.example`

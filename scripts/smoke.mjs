@@ -4,8 +4,8 @@
  *
  * 检查：
  *   API  : /health、/v1/workspace/summary、/v1/data/{orders,products,aftersales}、
- *          /v1/kb/docs、POST /v1/intent
- *   Pages: /chat、/kb、/overview（200 + text/html）
+ *          /v1/kb/docs、POST /v1/intent、/v1/tickets、/v1/tickets/stats
+ *   Pages: /chat、/workbench、/kb、/overview（200 + text/html）
  *
  * 用法：
  *   node scripts/smoke.mjs
@@ -228,9 +228,20 @@ await check("POST /v1/intent", async () => {
   assert(intent.length > 0, "intent 为空");
 });
 
-for (const path of ["/chat", "/kb", "/overview"]) {
+for (const path of ["/chat", "/workbench", "/kb", "/overview"]) {
   await check(`GET ${path}`, () => getHtml(path));
 }
+
+await check("GET /v1/tickets", async () => {
+  assertArray(await getJson("/v1/tickets"), "tickets");
+});
+
+await check("GET /v1/tickets/stats", async () => {
+  const data = await getJson("/v1/tickets/stats");
+  assert(isObject(data), `响应应为对象，实际 ${typeof data}`);
+  assert(typeof data.total === "number", `total 应为数字，实际 ${typeof data.total}`);
+  assert(typeof data.pending === "number", `pending 应为数字，实际 ${typeof data.pending}`);
+});
 
 log(`PASS ${passed}/${total}`);
 if (passed === total) {

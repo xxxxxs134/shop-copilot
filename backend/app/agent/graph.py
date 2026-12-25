@@ -41,6 +41,7 @@ from langgraph.graph import END, START, StateGraph
 from . import escalation as escalation_mod
 from . import guard
 from . import router as router_mod
+from . import tickets as tickets_mod
 from .llm import chat, chat_json, stream_text
 from .tools import REGISTRY, save_sale as save_sale_mod
 
@@ -99,6 +100,7 @@ class AgentState(TypedDict):
     clarify_count: int     # 连续低置信/澄清轮次（跨轮持久，第 3 次规则⑤升级）
     save_sale: dict | None  # 本轮挽单方案卡（done 事件透传）
     save_sale_confirmed: bool  # 确定性挽单接受短路标记（router → END）
+    transfer_ticket: dict | None  # 本轮落库的转人工工单（done 事件透传）
 
 
 # ── 事件发射（SSE）─────────────────────────────────────
@@ -388,6 +390,7 @@ async def intent_router(state: AgentState) -> dict:
         "final": "",
         "save_sale": None,
         "save_sale_confirmed": False,
+        "transfer_ticket": None,
     }
 
     # ① LLM 前确定性挽单回复识别：接受 → 短路确认（不跑 LLM）；拒绝 → 置 rejected 后转售后继续退款
@@ -720,14 +723,15 @@ async def aftersales_node(state: AgentState) -> dict:
 
 
 async def escalation_node(state: AgentState) -> dict:
-    """投诉 → 生成结构化工单（对齐 RTY798 escalation_agent）。"""
+    """投诉 → 生成结构化工单 → 持久化 transfer_tickets（坐席工作台队列）。"""
     _step("escalation", "进入投诉升级专家，生成结构化工单")
     parsed = await chat_json(
         [{"role": "system", "content": ESCALATION_PROMPT}, *state["messages"]],
         temperature=0.2,
     )
+    ticket_id = f"TK-{datetime.now().strftime('%Y%m%d%H%M%S')}"
     ticket = {
-        "ticket_id": f"TK-{datetime.now().strftime('%Y%m%d%H%M%S')}",
+        "ticket_id": ticket_id,
         "timestamp": datetime.now().isoformat(),
         "ticket_summary": parsed.get("ticket_summary", "客户投诉"),
         "issue_category": parsed.get("issue_category", "投诉"),
@@ -735,13 +739,49 @@ async def escalation_node(state: AgentState) -> dict:
         "urgency": parsed.get("urgency", "medium"),
         "suggested_action": parsed.get("suggested_action", ""),
     }
+
+    # 规则命中信息在 router 的 escalation_check thought 里；无则视为模型判定
+    rule_id, rule_name, rule_reason = "MODEL_ESCALATION", "模型判定升级", ""
+    for step in state.get("thought_chain") or []:
+        if isinstance(step, dict) and step.get("agent") == "escalation_check":
+            rule_id = str(step.get("rule_id") or rule_id)
+            rule_name = str(step.get("rule_name") or rule_name)
+            rule_reason = str(step.get("reason") or "")
+            break
+
+    try:
+        res = await asyncio.to_thread(
+            tickets_mod.create_ticket,
+            ticket_id,
+            session_id=tickets_mod.CURRENT_SESSION_ID.get(),
+            rule_id=rule_id,
+            rule_name=rule_name,
+            reason=rule_reason or str(ticket.get("detail") or "")[:200],
+            category=str(ticket.get("issue_category") or "投诉")[:40],
+            urgency=str(ticket.get("urgency") or "medium")[:16],
+            summary=str(ticket.get("ticket_summary") or "")[:500],
+        )
+        if res.get("ok") and res.get("ticket"):
+            persisted = res["ticket"]
+            ticket["state"] = persisted.get("state")
+            ticket["session_id"] = persisted.get("session_id")
+            ticket["rule_id"] = persisted.get("rule_id", rule_id)
+            if res.get("reused"):
+                ticket["ticket_id"] = persisted.get("ticket_id", ticket_id)
+    except Exception:  # noqa: BLE001 — 落库失败不阻断对话，工单仍在 done 里展示
+        logger.exception("转人工工单落库失败 ticket_id=%s", ticket_id)
+        ticket["state"] = "pending"
+        ticket["persist_error"] = True
+
     return {
         "escalation_ticket": ticket,
+        "transfer_ticket": ticket,
         "thought_chain": [*state.get("thought_chain", []), _thought(
             "escalation",
             _user_text_of(state),
             f"已生成工单 {ticket['ticket_id']}",
-            f"类别:{ticket['issue_category']} 紧急度:{ticket['urgency']}",
+            f"类别:{ticket['issue_category']} 紧急度:{ticket['urgency']}"
+            + (f" · 规则:{rule_id}" if rule_id != "MODEL_ESCALATION" else ""),
         )],
     }
 
@@ -1028,6 +1068,7 @@ def _blocked_result(user_text: str) -> dict:
         "kb_hits": [],
         "router": {"intent": "clarify", "confidence": 0.0, "sentiment": None},
         "save_sale": None,
+        "transfer_ticket": None,
     }
 
 
@@ -1060,6 +1101,7 @@ async def _invoke_graph(
     if guard_note:
         initial["guard_note"] = guard_note
     session_token = save_sale_mod.CURRENT_SESSION_ID.set(thread_id)
+    ticket_session_token = tickets_mod.CURRENT_SESSION_ID.set(thread_id)
     tracker: list[dict] = []
     tracker_token = _SAVE_SALE_TRACKER.set(tracker)
     try:
@@ -1083,9 +1125,11 @@ async def _invoke_graph(
             },
             "reflection_round": result.get("reflection_round", 0),
             "save_sale": save_sale_card,
+            "transfer_ticket": result.get("transfer_ticket"),
         }
     finally:
         save_sale_mod.CURRENT_SESSION_ID.reset(session_token)
+        tickets_mod.CURRENT_SESSION_ID.reset(ticket_session_token)
         _SAVE_SALE_TRACKER.reset(tracker_token)
 
 
@@ -1100,6 +1144,7 @@ def _done_event(result: dict) -> dict:
         "router": result.get("router", {}),
         "final": result.get("final", ""),
         "save_sale": result.get("save_sale"),
+        "transfer_ticket": result.get("transfer_ticket"),
     }
 
 

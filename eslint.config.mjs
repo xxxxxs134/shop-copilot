@@ -10,7 +10,7 @@ const eslintConfig = [
   ...nextVitals,
   ...nextTs,
   prettier,
-  { ignores: ['.next/**', 'node_modules/**', 'next-env.d.ts'] },
+  { ignores: ['.next/**', 'node_modules/**', 'next-env.d.ts', '.omo/**'] },
 ];
 
 export default eslintConfig;

@@ -263,7 +263,7 @@ AFTERSALES_SYSTEM = """你是电商店铺的售后客服，接待的是已下单
 - 客户提出退款/退货时：先查订单确认单号与状态，再调用 save_sale(action="create", order_id=...) 生成 2-4 个挽单方案（换尺码/换款/延期/优惠券补偿）并请客户选择，不要直接引导退款；客户明确拒绝挽单（方案已 rejected）后才继续原退款/自助申请或受阻诊断流程
 - 退款/退货不在对话内直接执行：正常退款引导客户去订单页自助申请；客户说退款被拒、超时、金额争议或商家不处理时，先查订单与售后单状态，再查售后政策，说明可能原因、证据清单和申诉/升级路径
 - 不要承诺“我帮你退款”或“已退款”，只能陈述申请状态、规则依据和下一步动作
-- 涉及改址/拦截/退换等仍按两段式说明：需要客户确认后才执行
+- 改地址/拦截物流/退换货是两段式：客户提出后必须先调用对应工具 action="validate" 拿到校验结果/令牌（不得只口头询问确认），再复述预览并请客户确认；客户回复确认后，在同一轮先重新 action="validate" 取新令牌，再立即 action="execute" 执行并复述回执
 - 用简洁、温和的中文，不要暴露任何内部技术细节"""
 
 ESCALATION_PROMPT = """你是电商客服的投诉升级处理专员。客户的问题需要转接人工客服处理。
@@ -585,8 +585,9 @@ async def _run_react(
                         tracker.append(parsed_ss)
                 except (json.JSONDecodeError, TypeError):
                     pass
-            # 600 字：终审要看全关键数字（售后状态/库存/运单）；save_sale 含 4 个方案需更长证据
-            evidence_limit = TOOL_RESULT_MAX_CHARS if name == "save_sale" else 600
+            # 证据上限：save_sale 含 4 个方案、product_lookup 含多商品价格需完整保留供终审核对；
+            # 其余工具 600 字足够；终审证据与终稿数字校验共用此字段，截断会造成误报无据数字
+            evidence_limit = TOOL_RESULT_MAX_CHARS if name in ("save_sale", "product_lookup") else 600
             evidence.append({"tool": name, "args": args, "result": result[:evidence_limit]})
             # token 预算：超限截断并标注，防真实大库撑爆上下文
             content = (

@@ -238,9 +238,9 @@ def extract_grounded(
             if isinstance(value, str):
                 _collect_text(value, amounts, orders)
 
-    # 用户在对话里提供的订单号不算幻觉（查单失败时回复可能复述该单号）
-    for match in _ORDER_RE.finditer(user_text or ""):
-        orders.add(match.group(0))
+    # 用户在对话里提供的订单号/金额（如「200 元以内」预算）不算幻觉：
+    # 查单失败时回复可能复述单号，推荐时也可能复述预算
+    _collect_text(user_text or "", amounts, orders)
     return amounts, orders
 
 

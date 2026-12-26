@@ -661,16 +661,9 @@ export function ChatWindow() {
         onQuickStart={runDemo}
       />
 
-      {/* 主聊天列 */}
-      <div className="relative flex min-w-0 flex-1 flex-col">
-        {detectedOrder && (
-          <OrderDetailCard
-            orderId={detectedOrder}
-            refreshKey={agentStreaming ? 1 : 0}
-            onClose={() => setDismissedOrder(detectedOrder)}
-          />
-        )}
-        <div className="flex h-full w-full flex-1 flex-col">
+      {/* 主聊天列（订单详情抽屉在 lg+ 并排占位，避免遮挡发送按钮与顶栏按钮） */}
+      <div className="relative flex min-w-0 flex-1 overflow-hidden">
+        <div className="flex h-full min-w-0 flex-1 flex-col">
           {/* 顶栏：当前会话标题 + 模式切换 + 新建会话 */}
           <header className="sticky top-0 z-10 shrink-0 border-b border-line bg-surface/95 backdrop-blur">
             <div className="mx-auto flex w-full max-w-3xl items-center justify-between gap-3 px-4 py-3">
@@ -891,6 +884,13 @@ export function ChatWindow() {
             </div>
           </form>
         </div>
+        {detectedOrder && (
+          <OrderDetailCard
+            orderId={detectedOrder}
+            refreshKey={agentStreaming ? 1 : 0}
+            onClose={() => setDismissedOrder(detectedOrder)}
+          />
+        )}
       </div>
 
       {/* 引用溯源卡片 */}

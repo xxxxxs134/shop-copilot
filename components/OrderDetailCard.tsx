@@ -53,7 +53,8 @@ export function OrderDetailCard({
   }, [orderId, requestKey]);
 
   return (
-    <div className="absolute right-0 top-0 z-20 h-full w-72 border-l border-slate-200 bg-white shadow-xl">
+    // lg+ 与大屏并排占位（不遮挡发送/新建会话按钮）；窄屏保持浮层
+    <div className="absolute right-0 top-0 z-20 h-full w-72 border-l border-slate-200 bg-white shadow-xl lg:static lg:z-auto lg:shrink-0 lg:shadow-none">
       <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
         <h3 className="text-sm font-semibold text-slate-700">订单详情</h3>
         <button
